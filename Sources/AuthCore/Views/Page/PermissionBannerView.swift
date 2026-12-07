@@ -1,0 +1,109 @@
+import SwiftUI
+
+/// Inline amber approval card with one button per ACP `PermissionOption`.
+struct PermissionBannerView: View {
+    let request: PendingPermissionRequest
+    var workspace: String?
+    var onSelect: (String?) -> Void
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 8) {
+                Image(systemName: "exclamationmark.shield.fill")
+                    .font(.system(size: 15))
+                    .foregroundStyle(Theme.warning)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("\(request.provider.displayName) wants to \(verb)")
+                        .font(.system(size: 13, weight: .semibold))
+                        .foregroundStyle(Theme.textPrimary)
+                    Text(request.title)
+                        .font(.system(size: 12.5))
+                        .foregroundStyle(Theme.textSecondary)
+                        .lineLimit(2)
+                }
+                Spacer()
+                if let kind = request.kind {
+                    Text(kind)
+                        .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
+                        .foregroundStyle(Theme.warning)
+                        .padding(.horizontal, 6).padding(.vertical, 2)
+                        .background(Capsule().fill(Theme.warningFill))
+                }
+            }
+            if let detail = request.detail {
+                Text(detail)
+                    .font(.system(size: 12, design: .monospaced))
+                    .foregroundStyle(Theme.textPrimary)
+                    .textSelection(.enabled)
+                    .lineLimit(6)
+                    .padding(8)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(RoundedRectangle(cornerRadius: 6).fill(Theme.codeBackground))
+            }
+            if !request.locations.isEmpty {
+                VStack(alignment: .leading, spacing: 2) {
+                    ForEach(request.locations, id: \.self) { loc in
+                        HStack(spacing: 5) {
+                            Image(systemName: outside(loc) ? "exclamationmark.triangle.fill" : "doc")
+                                .foregroundStyle(outside(loc) ? Theme.danger : Theme.textTertiary)
+                            Text(loc).lineLimit(1).truncationMode(.middle)
+                        }
+                        .font(.system(size: 11.5, design: .monospaced))
+                        .foregroundStyle(Theme.textSecondary)
+                    }
+                }
+            }
+            HStack(spacing: 8) {
+                Spacer()
+                ForEach(sortedOptions) { option in
+                    Button { onSelect(option.optionId) } label: {
+                        Text(option.name)
+                            .font(.system(size: 12, weight: .semibold))
+                            .padding(.horizontal, 12).padding(.vertical, 5)
+                            .background(Capsule().fill(fill(option)))
+                            .foregroundStyle(option.kind == "allow_once" ? Color.white : Theme.textPrimary)
+                    }
+                    .buttonStyle(.plain)
+                }
+                if request.options.isEmpty {
+                    Button("Dismiss") { onSelect(nil) }
+                }
+            }
+        }
+        .padding(14)
+        .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(Theme.warningFill))
+        .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(Theme.warning.opacity(0.5)))
+    }
+
+    private var verb: String {
+        switch request.kind {
+        case "edit": return "edit a file"
+        case "delete": return "delete a file"
+        case "execute": return "run a command"
+        case "read": return "read a file"
+        case "fetch": return "fetch from the web"
+        case "move": return "move a file"
+        default: return "use a tool"
+        }
+    }
+
+    /// Reject options first (left), allow-always, then the primary allow-once (right).
+    private var sortedOptions: [PermissionOptionInfo] {
+        let rank: [String: Int] = ["reject_always": 0, "reject_once": 1, "allow_always": 2, "allow_once": 3]
+        return request.options.sorted { (rank[$0.kind] ?? 1) < (rank[$1.kind] ?? 1) }
+    }
+
+    private func fill(_ o: PermissionOptionInfo) -> Color {
+        switch o.kind {
+        case "allow_once": return Theme.accent
+        case "allow_always": return Theme.subtleFill
+        default: return Theme.danger.opacity(0.14)
+        }
+    }
+
+    private func outside(_ path: String) -> Bool {
+        guard let workspace else { return false }
+        return !WorkspaceController.isInside(WorkspaceController.canonicalPath(path, relativeTo: workspace),
+                                             root: WorkspaceController.canonicalPath(workspace, relativeTo: nil))
+    }
+}

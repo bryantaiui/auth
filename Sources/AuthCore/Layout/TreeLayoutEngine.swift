@@ -1,0 +1,232 @@
+import CoreGraphics
+import Foundation
+
+/// Pure, deterministic 2D outward-branching layout. Block `position` is the card's top-left corner
+/// in world coordinates. Screen = world × scale + offset.
+enum TreeLayoutEngine {
+    static let cardWidth: CGFloat = 360
+    static let defaultCardWidth: CGFloat = cardWidth
+    static let minCardWidth: CGFloat = 280
+    static let maxCardWidth: CGFloat = 840
+    static let cardHeight: CGFloat = 180
+    static let horizontalGap: CGFloat = 120
+    static let verticalGap: CGFloat = 48
+    static let strideX: CGFloat = cardWidth + horizontalGap   // 480
+    static let strideY: CGFloat = cardHeight + verticalGap    // 228
+    static let collisionPadding: CGFloat = 24
+    static let rootSeparation: CGFloat = verticalGap * 2.5
+
+    static var cardSize: CGSize { CGSize(width: cardWidth, height: cardHeight) }
+
+    static func height(for block: BlockNode, heights: [UUID: CGFloat] = [:]) -> CGFloat {
+        guard let h = heights[block.id], h.isFinite else { return cardHeight }
+        return max(cardHeight, h)
+    }
+
+    /// Rendered card width: the user's custom width clamped to 280…840, else the default 360.
+    static func width(for block: BlockNode) -> CGFloat {
+        guard let w = block.customWidth, w.isFinite else { return defaultCardWidth }
+        return clamp(CGFloat(w), minCardWidth, maxCardWidth)
+    }
+
+    static func rect(at p: CanvasPoint, height: CGFloat = cardHeight, width: CGFloat = cardWidth) -> CGRect {
+        CGRect(x: p.x, y: p.y, width: width, height: max(cardHeight, height))
+    }
+
+    static func rect(_ b: BlockNode, heights: [UUID: CGFloat] = [:]) -> CGRect {
+        rect(at: b.position, height: height(for: b, heights: heights), width: width(for: b))
+    }
+
+    /// Edge-drag resize. Right edge: x fixed. Left edge: the right edge stays anchored.
+    /// Returns the new (clamped) width and x.
+    static func resized(originX: Double, originWidth: CGFloat, deltaX: CGFloat, scale: Double, leftEdge: Bool) -> (width: CGFloat, x: Double) {
+        let s = max(scale.isFinite ? scale : 1, 0.01)
+        let d = deltaX.isFinite ? deltaX / CGFloat(s) : 0
+        let w = clamp(leftEdge ? originWidth - d : originWidth + d, minCardWidth, maxCardWidth)
+        let x = leftEdge ? originX + Double(originWidth - w) : originX
+        return (w, x)
+    }
+
+    // MARK: Incremental placement
+
+    /// Position for a new child of `parent`, never moving existing (incl. manually placed) blocks.
+    static func positionForNewChild(of parent: BlockNode, in blocks: [BlockNode], heights: [UUID: CGFloat] = [:],
+                                    childWidth: CGFloat = defaultCardWidth) -> CanvasPoint {
+        let x = parent.position.x + Double(width(for: parent) + horizontalGap)
+        let siblings = blocks.filter { $0.parentId == parent.id }
+        let usedYs = siblings.map(\.position.y)
+        let parentH = height(for: parent, heights: heights)
+        let stepSize = max(strideY, parentH + verticalGap)
+
+        func isUsed(_ y: Double) -> Bool { usedYs.contains { abs($0 - y) < 1 } }
+        func isClear(_ y: Double) -> Bool {
+            let r = rect(at: CanvasPoint(x: x, y: y), width: childWidth).insetBy(dx: -collisionPadding, dy: -collisionPadding)
+            return !blocks.contains { r.intersects(rect($0, heights: heights)) }
+        }
+
+        // Outward slot sequence: 0, +1, −1, +2, −2, … × stepSize around the parent's row.
+        let base = parent.position.y
+        for k in 0..<400 {
+            let step = k == 0 ? 0 : (k % 2 == 1 ? (k + 1) / 2 : -(k / 2))
+            let y = base + Double(step) * Double(stepSize)
+            if k == 0 && !siblings.isEmpty { continue }
+            if !isUsed(y) && isClear(y) { return CanvasPoint(x: x, y: y) }
+        }
+        // Fallback: directly below everything in this column.
+        let column = blocks.filter { rect($0, heights: heights).intersects(CGRect(x: x, y: -1e9, width: Double(childWidth), height: 2e9)) }
+        let bottom = column.map { Double(rect($0, heights: heights).maxY) }.max() ?? base
+        return CanvasPoint(x: x, y: bottom + Double(verticalGap + collisionPadding))
+    }
+
+    /// Position for an additional independent root, below everything on the canvas.
+    static func positionForNewRoot(in blocks: [BlockNode], heights: [UUID: CGFloat] = [:]) -> CanvasPoint {
+        guard !blocks.isEmpty else { return .zero }
+        let roots = blocks.filter { $0.parentId == nil }
+        let minX = roots.map(\.position.x).min() ?? 0
+        let bottom = blocks.map { Double(rect($0, heights: heights).maxY) }.max() ?? 0
+        return CanvasPoint(x: minX, y: bottom + Double(rootSeparation))
+    }
+
+    // MARK: Tidy tree
+
+    /// Subtree-height tidy layout for every root tree. Children are ordered by creation time.
+    static func tidyLayout(_ blocks: [BlockNode], heights: [UUID: CGFloat] = [:]) -> [UUID: CanvasPoint] {
+        let ids = Set(blocks.map(\.id))
+        var byId: [UUID: BlockNode] = [:]
+        var childrenOf: [UUID: [BlockNode]] = [:]
+        var roots: [BlockNode] = []
+        for b in blocks {
+            byId[b.id] = b
+            if let p = b.parentId, ids.contains(p) { childrenOf[p, default: []].append(b) } else { roots.append(b) }
+        }
+        for k in childrenOf.keys { childrenOf[k]!.sort { ($0.createdAt, $0.id.uuidString) < ($1.createdAt, $1.id.uuidString) } }
+        roots.sort { ($0.createdAt, $0.id.uuidString) < ($1.createdAt, $1.id.uuidString) }
+
+        func nodeHeight(_ id: UUID) -> CGFloat {
+            guard let b = byId[id] else { return cardHeight }
+            return height(for: b, heights: heights)
+        }
+
+        var subtreeHeights: [UUID: CGFloat] = [:]
+        func subtreeHeight(_ id: UUID, _ guardSet: inout Set<UUID>) -> CGFloat {
+            if let h = subtreeHeights[id] { return h }
+            let nh = nodeHeight(id)
+            guard guardSet.insert(id).inserted else { return nh }
+            let kids = childrenOf[id] ?? []
+            let h: CGFloat
+            if kids.isEmpty {
+                h = nh
+            } else {
+                h = max(nh, kids.reduce(0) { $0 + subtreeHeight($1.id, &guardSet) } + verticalGap * CGFloat(kids.count - 1))
+            }
+            subtreeHeights[id] = h
+            return h
+        }
+
+        var result: [UUID: CanvasPoint] = [:]
+        func nodeWidth(_ id: UUID) -> CGFloat {
+            byId[id].map { width(for: $0) } ?? defaultCardWidth
+        }
+
+        // x is derived from the parent's actual right edge, so a widened card never overlaps its children.
+        // Sibling subtrees occupy disjoint vertical bands, so differing widths can't cause overlaps either.
+        func place(_ id: UUID, x: CGFloat, centerY: CGFloat) {
+            guard result[id] == nil else { return }
+            let nh = nodeHeight(id)
+            result[id] = CanvasPoint(x: Double(x), y: Double(centerY - nh / 2))
+            let childX = x + nodeWidth(id) + horizontalGap
+            let kids = childrenOf[id] ?? []
+            guard !kids.isEmpty else { return }
+            let total = kids.reduce(0) { $0 + (subtreeHeights[$1.id] ?? nodeHeight($1.id)) } + verticalGap * CGFloat(kids.count - 1)
+            var top = centerY - total / 2
+            for k in kids {
+                let h = subtreeHeights[k.id] ?? nodeHeight(k.id)
+                place(k.id, x: childX, centerY: top + h / 2)
+                top += h + verticalGap
+            }
+            // Post-order: center the parent between its first and last child's centers, clamped within its band.
+            if let firstChild = kids.first, let lastChild = kids.last,
+               let fp = result[firstChild.id], let lp = result[lastChild.id] {
+                let firstMid = CGFloat(fp.y) + nodeHeight(firstChild.id) / 2
+                let lastMid = CGFloat(lp.y) + nodeHeight(lastChild.id) / 2
+                let bandH = subtreeHeights[id] ?? nh
+                let bandTop = centerY - bandH / 2
+                let bandBottom = centerY + bandH / 2
+                let idealY = (firstMid + lastMid) / 2 - nh / 2
+                let clampedY = clamp(idealY, bandTop, max(bandTop, bandBottom - nh))
+                result[id] = CanvasPoint(x: result[id]!.x, y: Double(clampedY))
+            }
+        }
+
+        var cursorTop: CGFloat = 0
+        for r in roots {
+            var g = Set<UUID>()
+            let h = subtreeHeight(r.id, &g)
+            place(r.id, x: 0, centerY: cursorTop + h / 2)
+            cursorTop += h + rootSeparation
+        }
+        // Anchor the first root at y = 0 so the layout is stable around the origin.
+        if let first = roots.first, let p = result[first.id] {
+            let dy = -p.y
+            for (k, v) in result { result[k] = CanvasPoint(x: v.x, y: v.y + dy) }
+        }
+        return result
+    }
+
+    // MARK: Geometry
+
+    static func boundingRect(_ blocks: [BlockNode], heights: [UUID: CGFloat] = [:]) -> CGRect? {
+        guard let first = blocks.first else { return nil }
+        return blocks.dropFirst().reduce(rect(first, heights: heights)) { $0.union(rect($1, heights: heights)) }
+    }
+
+    static func hasOverlaps(_ blocks: [BlockNode], heights: [UUID: CGFloat] = [:]) -> Bool {
+        for i in blocks.indices {
+            for j in blocks.indices where j > i {
+                if rect(blocks[i], heights: heights).intersects(rect(blocks[j], heights: heights)) { return true }
+            }
+        }
+        return false
+    }
+
+    static func worldToScreen(_ p: CGPoint, _ v: ViewportState) -> CGPoint {
+        CGPoint(x: p.x * v.scale + v.offsetX, y: p.y * v.scale + v.offsetY)
+    }
+
+    static func screenToWorld(_ p: CGPoint, _ v: ViewportState) -> CGPoint {
+        CGPoint(x: (p.x - v.offsetX) / v.scale, y: (p.y - v.offsetY) / v.scale)
+    }
+
+    static func screenRect(_ b: BlockNode, _ v: ViewportState, heights: [UUID: CGFloat] = [:]) -> CGRect {
+        let o = worldToScreen(CGPoint(x: b.position.x, y: b.position.y), v)
+        let h = height(for: b, heights: heights)
+        return CGRect(x: o.x, y: o.y, width: width(for: b) * v.scale, height: h * v.scale)
+    }
+
+    /// Zoom keeping the world point under `anchor` (screen) fixed.
+    static func zoom(_ v: ViewportState, to newScale: Double, anchor: CGPoint) -> ViewportState {
+        let s = clamp(newScale, ViewportState.minScale, ViewportState.maxScale)
+        let world = screenToWorld(anchor, v)
+        var out = v
+        out.scale = s
+        out.offsetX = anchor.x - world.x * s
+        out.offsetY = anchor.y - world.y * s
+        return out
+    }
+
+    /// Viewport that fits `bounds` into `size` with padding (scale capped at 1.0).
+    static func fit(_ bounds: CGRect, in size: CGSize, padding: CGFloat = 80) -> ViewportState {
+        guard size.width > 1, size.height > 1 else { return ViewportState() }
+        let availW = max(1, size.width - padding * 2)
+        let availH = max(1, size.height - padding * 2)
+        let s = clamp(min(availW / bounds.width, availH / bounds.height, 1.0), ViewportState.minScale, ViewportState.maxScale)
+        return ViewportState(offsetX: size.width / 2 - bounds.midX * s,
+                             offsetY: size.height / 2 - bounds.midY * s, scale: s)
+    }
+
+    /// Viewport that centers `block` at the current (or given) scale.
+    static func center(on b: BlockNode, in size: CGSize, scale: Double, heights: [UUID: CGFloat] = [:]) -> ViewportState {
+        let r = rect(b, heights: heights)
+        return ViewportState(offsetX: size.width / 2 - r.midX * scale, offsetY: size.height / 2 - r.midY * scale, scale: scale)
+    }
+}
