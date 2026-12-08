@@ -6,9 +6,11 @@ import Foundation
 enum TreeLayoutEngine {
     static let cardWidth: CGFloat = 360
     static let defaultCardWidth: CGFloat = cardWidth
-    static let minCardWidth: CGFloat = 280
-    static let maxCardWidth: CGFloat = 840
+    static let minCardWidth: CGFloat = 160
     static let cardHeight: CGFloat = 180
+    static let minCardHeight: CGFloat = 96
+    /// Only a finite safety ceiling against CGFloat.infinity / CoreGraphics overflow — effectively unlimited.
+    static let finiteSanityLimit: CGFloat = 100_000
     static let horizontalGap: CGFloat = 120
     static let verticalGap: CGFloat = 48
     static let strideX: CGFloat = cardWidth + horizontalGap   // 480
@@ -18,19 +20,28 @@ enum TreeLayoutEngine {
 
     static var cardSize: CGSize { CGSize(width: cardWidth, height: cardHeight) }
 
+    /// Layout height: the user's fixed height (unbounded positive ≥ minCardHeight) when set,
+    /// else the measured full-content height (never below the default card height).
     static func height(for block: BlockNode, heights: [UUID: CGFloat] = [:]) -> CGFloat {
+        if let custom = customHeight(for: block) { return custom }
         guard let h = heights[block.id], h.isFinite else { return cardHeight }
         return max(cardHeight, h)
     }
 
-    /// Rendered card width: the user's custom width clamped to 280…840, else the default 360.
+    /// The clamped fixed height (only lower-bounded + finite sanity cap), or nil when auto-fit.
+    static func customHeight(for block: BlockNode) -> CGFloat? {
+        guard let h = block.customHeight, h.isFinite else { return nil }
+        return clamp(CGFloat(h), minCardHeight, finiteSanityLimit)
+    }
+
+    /// Rendered card width: user's custom width (unlimited positive ≥ minCardWidth), else default 360.
     static func width(for block: BlockNode) -> CGFloat {
         guard let w = block.customWidth, w.isFinite else { return defaultCardWidth }
-        return clamp(CGFloat(w), minCardWidth, maxCardWidth)
+        return clamp(CGFloat(w), minCardWidth, finiteSanityLimit)
     }
 
     static func rect(at p: CanvasPoint, height: CGFloat = cardHeight, width: CGFloat = cardWidth) -> CGRect {
-        CGRect(x: p.x, y: p.y, width: width, height: max(cardHeight, height))
+        CGRect(x: p.x, y: p.y, width: width, height: max(minCardHeight, height.isFinite ? height : cardHeight))
     }
 
     static func rect(_ b: BlockNode, heights: [UUID: CGFloat] = [:]) -> CGRect {
@@ -42,9 +53,47 @@ enum TreeLayoutEngine {
     static func resized(originX: Double, originWidth: CGFloat, deltaX: CGFloat, scale: Double, leftEdge: Bool) -> (width: CGFloat, x: Double) {
         let s = max(scale.isFinite ? scale : 1, 0.01)
         let d = deltaX.isFinite ? deltaX / CGFloat(s) : 0
-        let w = clamp(leftEdge ? originWidth - d : originWidth + d, minCardWidth, maxCardWidth)
+        let w = clamp(leftEdge ? originWidth - d : originWidth + d, minCardWidth, finiteSanityLimit)
         let x = leftEdge ? originX + Double(originWidth - w) : originX
         return (w, x)
+    }
+
+    /// Which borders a 2D resize drag moves. Corners combine a horizontal and a vertical edge.
+    struct ResizeEdge: OptionSet, Hashable, Sendable {
+        let rawValue: Int
+        static let left = ResizeEdge(rawValue: 1 << 0)
+        static let right = ResizeEdge(rawValue: 1 << 1)
+        static let top = ResizeEdge(rawValue: 1 << 2)
+        static let bottom = ResizeEdge(rawValue: 1 << 3)
+        static let topLeft: ResizeEdge = [.top, .left]
+        static let topRight: ResizeEdge = [.top, .right]
+        static let bottomLeft: ResizeEdge = [.bottom, .left]
+        static let bottomRight: ResizeEdge = [.bottom, .right]
+
+        static let all: [ResizeEdge] = [.left, .right, .top, .bottom, .topLeft, .topRight, .bottomLeft, .bottomRight]
+        var isCorner: Bool { (contains(.left) || contains(.right)) && (contains(.top) || contains(.bottom)) }
+        var isHorizontal: Bool { contains(.left) || contains(.right) }
+        var isVertical: Bool { contains(.top) || contains(.bottom) }
+    }
+
+    /// Free 2D resize from any edge or corner. `delta` is the screen-space drag translation.
+    /// Left/top drags keep the opposite (right/bottom) edge anchored. Sizes clamp to the card limits.
+    static func resized2D(origin: CanvasPoint, originSize: CGSize, delta: CGSize, scale: Double,
+                          edges: ResizeEdge) -> (size: CGSize, origin: CanvasPoint) {
+        let s = CGFloat(max(scale.isFinite ? scale : 1, 0.01))
+        let dx = delta.width.isFinite ? delta.width / s : 0
+        let dy = delta.height.isFinite ? delta.height / s : 0
+        let ow = originSize.width.isFinite ? originSize.width : defaultCardWidth
+        let oh = originSize.height.isFinite ? originSize.height : cardHeight
+        var w = ow, h = oh
+        if edges.contains(.right) { w = ow + dx } else if edges.contains(.left) { w = ow - dx }
+        if edges.contains(.bottom) { h = oh + dy } else if edges.contains(.top) { h = oh - dy }
+        w = clamp(w, minCardWidth, finiteSanityLimit)
+        h = clamp(h, minCardHeight, finiteSanityLimit)
+        var o = origin
+        if edges.contains(.left) && !edges.contains(.right) { o.x = origin.x + Double(ow - w) }
+        if edges.contains(.top) && !edges.contains(.bottom) { o.y = origin.y + Double(oh - h) }
+        return (CGSize(width: w, height: h), o)
     }
 
     // MARK: Incremental placement
@@ -85,6 +134,25 @@ enum TreeLayoutEngine {
         let minX = roots.map(\.position.x).min() ?? 0
         let bottom = blocks.map { Double(rect($0, heights: heights).maxY) }.max() ?? 0
         return CanvasPoint(x: minX, y: bottom + Double(rootSeparation))
+    }
+
+    /// Two non-overlapping positions for parallel "Ask Both" sibling cards (Antigravity + Claude).
+    static func positionsForDualPair(parent: BlockNode?, in blocks: [BlockNode], heights: [UUID: CGFloat] = [:]) -> (CanvasPoint, CanvasPoint) {
+        if let parent {
+            let p1 = positionForNewChild(of: parent, in: blocks, heights: heights)
+            let virtual = BlockNode(parentId: parent.id, position: p1, agent: .antigravity, promptText: "")
+            let p2 = positionForNewChild(of: parent, in: blocks + [virtual], heights: heights)
+            return (p1, p2)
+        }
+        let p1 = positionForNewRoot(in: blocks, heights: heights)
+        let candidateX = p1.x + Double(defaultCardWidth + 48)
+        let candidateRect = rect(at: CanvasPoint(x: candidateX, y: p1.y)).insetBy(dx: -collisionPadding, dy: -collisionPadding)
+        if !blocks.contains(where: { candidateRect.intersects(rect($0, heights: heights)) }) {
+            return (p1, CanvasPoint(x: candidateX, y: p1.y))
+        }
+        let virtual = BlockNode(position: p1, agent: .antigravity, promptText: "")
+        let p2 = positionForNewRoot(in: blocks + [virtual], heights: heights)
+        return (p1, p2)
     }
 
     // MARK: Tidy tree

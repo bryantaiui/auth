@@ -270,7 +270,7 @@ extension SelfTestRunner {
 
         DispatchQueue.main.sync {
             MainActor.assumeIsolated {
-                let model = CommandPaletteModel(controller: nil)
+                let model = CommandPaletteModel(session: nil)
                 t.check(model.buildCommands(scope: .all).isEmpty, "palette without a controller is empty (no crash)")
                 let cmd = PaletteCommand(id: "x", title: "Reset Selected Card Width", group: .canvas, keywords: "resize default 360") {}
                 t.check(FuzzyMatcher.score("resize", command: cmd) != nil, "keywords are searchable")

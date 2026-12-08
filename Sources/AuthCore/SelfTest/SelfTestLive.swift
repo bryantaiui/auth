@@ -10,17 +10,18 @@ extension SelfTestRunner {
             try? FileManager.default.removeItem(at: root)
             try? FileManager.default.removeItem(at: ws)
         }
-        let ctl = await MainActor.run { () -> WorkspaceController in
+        let (ctl, session) = await MainActor.run { () -> (WorkspaceController, WindowSession) in
             let c = WorkspaceController(store: CanvasStore(root: root))
-            c.mutateCanvas(c.activeCanvasId) {
+            let s = WindowSession(controller: c, initialCanvasId: c.initialCanvasId())
+            c.mutateCanvas(s.activeCanvasId) {
                 $0.workspacePath = ws.path
                 $0.permissionPolicy = .autoInWorkspace
             }
-            return c
+            return (c, s)
         }
 
         func block(_ id: UUID?) async -> BlockNode? {
-            await MainActor.run { id.flatMap { ctl.activeCanvas?.block($0) } }
+            await MainActor.run { id.flatMap { session.activeCanvas?.block($0) } }
         }
         func waitDone(_ id: UUID?, timeout: TimeInterval = 240) async {
             let deadline = Date().addingTimeInterval(timeout)
@@ -30,7 +31,7 @@ extension SelfTestRunner {
             }
         }
         func submit(_ text: String, parent: UUID?, agent: AgentProvider = .antigravity, model: String? = nil, effort: String? = "low") async -> UUID? {
-            await MainActor.run { ctl.submitPrompt(text, parentId: parent, agent: agent, model: model, effort: effort) }
+            await MainActor.run { session.submitPrompt(text, parentId: parent, agent: agent, model: model, effort: effort) }
         }
 
         // 1) Root turn, auto-approved edit inside the workspace.
@@ -62,12 +63,12 @@ extension SelfTestRunner {
         t.check(b2?.responseMarkdown.lowercased().contains("pong") == false, "sibling branch did not see the other branch")
 
         // 4) Ask policy → inline permission → Allow once.
-        await MainActor.run { ctl.setPolicy(.ask) }
+        await MainActor.run { session.setPolicy(.ask) }
         let c3 = await submit("Create a file named second.txt in the current working directory containing exactly: two\nUse your file-writing tool, then reply 'done'.", parent: c1)
         var sawRequest = false
         let deadline = Date().addingTimeInterval(180)
         while Date() < deadline {
-            let (pending, status) = await MainActor.run { (ctl.permissions(for: c3!), ctl.activeCanvas?.block(c3!)?.status) }
+            let (pending, status) = await MainActor.run { (ctl.permissions(for: c3!), session.activeCanvas?.block(c3!)?.status) }
             if let req = pending.first {
                 sawRequest = true
                 t.check(status == .awaitingPermission, "block shows awaitingPermission while the banner is up")
@@ -94,9 +95,9 @@ extension SelfTestRunner {
 
         // 6) Persistence + clean shutdown.
         let ids = await MainActor.run { () -> (UUID?, Int) in
-            let id = ctl.activeCanvasId
+            let id = session.activeCanvasId
             ctl.shutdown()
-            return (id, ctl.activeCanvas?.blocks.count ?? 0)
+            return (id, session.activeCanvas?.blocks.count ?? 0)
         }
         let reloaded = ids.0.flatMap { CanvasStore(root: root).loadCanvas($0) }
         t.check(reloaded?.blocks.count == ids.1 && ids.1 == 5, "all \(ids.1) blocks persisted to disk")

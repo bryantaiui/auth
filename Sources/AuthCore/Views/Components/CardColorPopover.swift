@@ -3,6 +3,7 @@ import SwiftUI
 /// 8-swatch card color picker with "Apply to Branch" (tints the card and all of its descendants).
 struct CardColorPopover: View {
     @EnvironmentObject var controller: WorkspaceController
+    @EnvironmentObject var session: WindowSession
     let blockId: UUID
     let current: CardColor
     var onDone: () -> Void
@@ -10,7 +11,7 @@ struct CardColorPopover: View {
     @State private var hovered: CardColor?
 
     var body: some View {
-        let hasDescendants = (controller.activeCanvas?.subtreeIds(of: blockId).count ?? 1) > 1
+        let hasDescendants = (session.activeCanvas?.subtreeIds(of: blockId).count ?? 1) > 1
         VStack(alignment: .leading, spacing: 8) {
             HStack {
                 Text("Card Color")
@@ -32,7 +33,7 @@ struct CardColorPopover: View {
             PopoverRow(title: "Apply \(current.label) to Branch",
                        subtitle: hasDescendants ? "Tint this card and every descendant" : "This card has no descendants yet",
                        action: {
-                           controller.setCardColor(blockId, color: current, includeDescendants: true)
+                           session.setCardColor(blockId, color: current, includeDescendants: true)
                            onDone()
                        }) {
                 Image(systemName: "arrow.triangle.branch").font(.system(size: 12)).foregroundStyle(Theme.textSecondary)
@@ -46,7 +47,7 @@ struct CardColorPopover: View {
 
     private func swatch(_ c: CardColor) -> some View {
         Button {
-            controller.setCardColor(blockId, color: c)
+            session.setCardColor(blockId, color: c)
         } label: {
             ZStack {
                 if c == .default {

@@ -3,6 +3,8 @@ import Foundation
 extension WorkspaceController {
     /// Non-destructive kinds that may be auto-approved even when the agent reports no locations.
     nonisolated static let autoApprovableWithoutLocations: Set<String> = ["read", "edit", "search", "think"]
+    /// Safe read-only kinds auto-approved under `.default`.
+    nonisolated static let safeReadOnlyKinds: Set<String> = ["read", "search", "think", "fetch"]
 
     func handlePermissionRequest(_ incoming: PendingPermissionRequest) {
         var req = incoming
@@ -12,6 +14,7 @@ extension WorkspaceController {
         }
         req.canvasId = owner.canvas
         req.blockId = owner.block
+        streamingStore.touchActivity(for: owner.block)
 
         // Make sure the tool card exists so the banner and audit pill have a home.
         if let tcId = req.toolCallId {
@@ -23,28 +26,52 @@ extension WorkspaceController {
             }
         }
 
-        if doc.permissionPolicy == .autoInWorkspace, let workspace = doc.workspacePath,
-           Self.shouldAutoApprove(kind: req.kind, locations: req.locations, workspace: workspace),
-           let option = req.options.first(where: { $0.kind == "allow_once" }) ?? req.options.first(where: { $0.isAllow }) {
-            agents.respondPermission(req, optionId: option.optionId)
-            if let tcId = req.toolCallId {
-                mutateBlock(owner.canvas, owner.block) { b in
-                    if let i = b.toolCalls.firstIndex(where: { $0.id == tcId }) { b.toolCalls[i].autoApproved = true }
+        if Self.shouldAutoApprove(
+            policy: doc.permissionPolicy,
+            kind: req.kind,
+            locations: req.locations,
+            workspace: doc.workspacePath,
+            isUserQuestion: req.isUserQuestion,
+            hasUnverifiablePaths: req.hasUnverifiablePaths
+        ) {
+            let preferred: PermissionOptionInfo? = {
+                if doc.permissionPolicy == .turbo {
+                    return req.options.first(where: { $0.kind == "allow_always" })
+                        ?? req.options.first(where: { $0.kind == "allow_once" })
+                        ?? req.options.first(where: { $0.isAllow })
                 }
+                return req.options.first(where: { $0.kind == "allow_once" }) ?? req.options.first(where: { $0.isAllow })
+            }()
+            if let option = preferred {
+                agents.respondPermission(req, optionId: option.optionId)
+                if let tcId = req.toolCallId {
+                    mutateBlock(owner.canvas, owner.block) { b in
+                        if let i = b.toolCalls.firstIndex(where: { $0.id == tcId }) { b.toolCalls[i].autoApproved = true }
+                    }
+                }
+                return
             }
-            return
         }
 
         pendingPermissions.append(req)
         mutateBlock(owner.canvas, owner.block) { if $0.status == .streaming { $0.status = .awaitingPermission } }
+        attentionManager.notifyPermissionRequested(
+            canvasId: owner.canvas,
+            currentlyViewingCanvasId: focusedSession?.activeCanvasId,
+            notificationsEnabled: preferences.notificationsEnabled,
+            soundEnabled: preferences.notificationSoundEnabled
+        )
+        updateAttentionTracking()
     }
 
     /// User picked an option (or `nil` = cancel) on a permission banner.
     func resolvePermission(_ reqId: UUID, optionId: String?) {
         guard let i = pendingPermissions.firstIndex(where: { $0.id == reqId }) else { return }
         let req = pendingPermissions.remove(at: i)
+        if let bid = req.blockId { streamingStore.touchActivity(for: bid) }
         agents.respondPermission(req, optionId: optionId)
         restoreStreamingStatus(for: req)
+        updateAttentionTracking()
     }
 
     /// Responds `cancelled` to (and removes) every pending request matching `predicate`.
@@ -56,6 +83,7 @@ extension WorkspaceController {
             agents.respondPermission(req, optionId: nil)
             restoreStreamingStatus(for: req)
         }
+        updateAttentionTracking()
     }
 
     private func restoreStreamingStatus(for req: PendingPermissionRequest) {
@@ -68,6 +96,46 @@ extension WorkspaceController {
 
     func permissions(for blockId: UUID) -> [PendingPermissionRequest] {
         pendingPermissions.filter { $0.blockId == blockId }
+    }
+
+    func permissions(forCanvas canvasId: UUID?) -> [PendingPermissionRequest] {
+        guard let canvasId else { return [] }
+        return pendingPermissions.filter { $0.canvasId == canvasId }
+    }
+
+    /// Evaluates Auth's 4-mode local permission policy (`requestReview`, `default`, `auto`, `turbo`).
+    nonisolated static func shouldAutoApprove(
+        policy: PermissionPolicy,
+        kind: String?,
+        locations: [String],
+        workspace: String?,
+        isUserQuestion: Bool = false,
+        hasUnverifiablePaths: Bool = false
+    ) -> Bool {
+        // Clarifying user questions (`interaction_*`) must never be auto-approved, even in Turbo.
+        if isUserQuestion { return false }
+        switch policy {
+        case .requestReview:
+            return false
+        case .default:
+            if hasUnverifiablePaths { return false }
+            guard let kind, safeReadOnlyKinds.contains(kind) else { return false }
+            if locations.isEmpty { return true }
+            if let workspace {
+                let root = canonicalPath(workspace, relativeTo: nil)
+                return locations.allSatisfy { isInside(canonicalPath($0, relativeTo: workspace), root: root) }
+            }
+            return false
+        case .auto:
+            if hasUnverifiablePaths { return false }
+            if let workspace {
+                return shouldAutoApprove(kind: kind, locations: locations, workspace: workspace)
+            }
+            guard let kind, safeReadOnlyKinds.contains(kind), locations.isEmpty else { return false }
+            return true
+        case .turbo:
+            return true
+        }
     }
 
     /// Auto-approve only when every touched path is inside the workspace and nothing is a delete.

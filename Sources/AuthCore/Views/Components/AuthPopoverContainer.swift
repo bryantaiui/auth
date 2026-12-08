@@ -32,7 +32,7 @@ struct PopoverSectionHeader: View {
     let title: String
     var body: some View {
         Text(title.uppercased())
-            .font(.system(size: 10, weight: .semibold))
+            .font(Theme.font(10, weight: .semibold))
             .tracking(0.4)
             .foregroundStyle(Theme.textTertiary)
             .padding(.horizontal, 10).padding(.top, 6).padding(.bottom, 2)
@@ -56,12 +56,12 @@ struct PopoverRow<Leading: View>: View {
                 leading
                 VStack(alignment: .leading, spacing: 2) {
                     Text(title)
-                        .font(.system(size: 12.5, weight: isSelected ? .semibold : .medium))
+                        .font(Theme.font(12.5, weight: isSelected ? .semibold : .medium))
                         .foregroundStyle(Theme.textPrimary)
                         .lineLimit(1)
                     if let subtitle, !subtitle.isEmpty {
                         Text(subtitle)
-                            .font(.system(size: 11))
+                            .font(Theme.font(11))
                             .foregroundStyle(Theme.textTertiary)
                             .lineLimit(1)
                     }
@@ -69,13 +69,13 @@ struct PopoverRow<Leading: View>: View {
                 Spacer(minLength: 6)
                 if let trailingText {
                     Text(trailingText)
-                        .font(.system(size: 11, weight: .medium).monospacedDigit())
+                        .font(Theme.font(11, weight: .medium).monospacedDigit())
                         .foregroundStyle(Theme.textTertiary)
                 }
                 if isSelected {
                     Image(systemName: "checkmark")
                         .font(.system(size: 11, weight: .bold))
-                        .foregroundStyle(Theme.accent)
+                        .foregroundStyle(Theme.textPrimary)
                 }
             }
             .padding(.horizontal, 10).padding(.vertical, 8)

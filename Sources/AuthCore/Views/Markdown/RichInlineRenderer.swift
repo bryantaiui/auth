@@ -8,11 +8,18 @@ enum InlineMarkdown {
     /// Private-use sentinels that survive Markdown parsing and mark converted math spans.
     static let mathOpen: Character = "\u{E000}"
     static let mathClose: Character = "\u{E001}"
+    static let math2DOpen: Character = "\u{E002}"
+    static let math2DClose: Character = "\u{E003}"
     static let thinSpace = "\u{2009}"
 
-    /// Inline Markdown (bold, italic, strikethrough, `code`, links) → styled AttributedString:
+    /// Inline Markdown (bold, italic, strikethrough, `code`, links) → styled AttributedString (cached):
     /// Antigravity-style code pills, clickable file chips (`file://` links carry `.link`), clean Unicode math.
     static func render(_ source: String, size: CGFloat, workspace: String? = nil) -> AttributedString {
+        let ver = workspace.map { WorkspaceFileIndex.shared.version(for: $0) } ?? 0
+        return MarkdownRenderCache.shared.inlineAttributed(source, size: size, workspace: workspace, indexVersion: ver)
+    }
+
+    static func renderUncached(_ source: String, size: CGFloat, workspace: String? = nil) -> AttributedString {
         let prepared = InlineMath.markSpans(in: source)
         let options = AttributedString.MarkdownParsingOptions(
             allowsExtendedAttributes: false,
@@ -102,44 +109,88 @@ enum InlineMarkdown {
         return out
     }
 
-    /// Converted math spans: serif italic, sentinels removed.
+    /// Converted math spans: flat expressions get STIX italic styling; complex 2D expressions carry an `auth-math://` token.
     private static func styleMath(_ input: AttributedString, size: CGFloat) -> AttributedString {
-        guard input.characters.contains(mathOpen) else { return input }
         var attr = input
-        var guardCount = 0
-        while let open = attr.range(of: String(mathOpen)), guardCount < 200 {
-            guardCount += 1
-            if let close = attr[open.upperBound...].range(of: String(mathClose)) {
-                attr[open.upperBound..<close.lowerBound].font = Font.system(size: size * 1.02, design: .serif).italic()
-                attr[open.upperBound..<close.lowerBound].foregroundColor = Theme.mathText
-                attr.removeSubrange(close)
-                if let o = attr.range(of: String(mathOpen)) { attr.removeSubrange(o) }
-            } else {
-                attr.removeSubrange(open)
+        if attr.characters.contains(mathOpen) {
+            var guardCount = 0
+            while let open = attr.range(of: String(mathOpen)), guardCount < 200 {
+                guardCount += 1
+                if let close = attr[open.upperBound...].range(of: String(mathClose)) {
+                    attr[open.upperBound..<close.lowerBound].font = Font.custom("STIXTwoText-Italic", size: size * 1.04)
+                    attr[open.upperBound..<close.lowerBound].foregroundColor = Theme.mathText
+                    attr.removeSubrange(close)
+                    if let o = attr.range(of: String(mathOpen)) { attr.removeSubrange(o) }
+                } else {
+                    attr.removeSubrange(open)
+                }
             }
+            while let stray = attr.range(of: String(mathClose)) { attr.removeSubrange(stray) }
         }
-        while let stray = attr.range(of: String(mathClose)) { attr.removeSubrange(stray) }
+        if attr.characters.contains(math2DOpen) {
+            var guardCount = 0
+            while let open = attr.range(of: String(math2DOpen)), guardCount < 200 {
+                guardCount += 1
+                if let close = attr[open.upperBound...].range(of: String(math2DClose)) {
+                    let hex = String(attr[open.upperBound..<close.lowerBound].characters)
+                    var token = AttributedString("\u{FFFC}")
+                    token.link = URL(string: "auth-math://m\(guardCount)/\(hex)")
+                    attr.replaceSubrange(open.lowerBound..<close.upperBound, with: token)
+                } else {
+                    attr.removeSubrange(open)
+                }
+            }
+            while let stray = attr.range(of: String(math2DClose)) { attr.removeSubrange(stray) }
+        }
         return attr
     }
 }
 
-// MARK: - SwiftUI Text builder (inline file-type icons)
+// MARK: - SwiftUI Text builder (inline file-type icons & 2D math images)
 
 enum RichInlineText {
-    /// `Text` for a rendered inline run list; file chips get a colored file-type glyph in front.
-    static func text(_ attr: AttributedString) -> Text {
-        guard attr.runs.contains(where: { $0.link?.isFileURL == true }) else { return Text(attr) }
+    /// `Text` for a rendered inline run list; file chips get icons and 2D inline TeX renders as crisp STIX vector images.
+    static func text(_ attr: AttributedString, isDark: Bool = true, fontSize: CGFloat = Theme.bodySize) -> Text {
+        let hasSpecialRun = attr.runs.contains { run in
+            guard let url = run.link else { return false }
+            return url.isFileURL || url.scheme == "auth-math"
+        }
+        guard hasSpecialRun else { return Text(attr) }
+
         var result = Text("")
         for run in attr.runs {
-            let slice = AttributedString(attr[run.range])
-            if let url = run.link, url.isFileURL {
+            if let url = run.link, url.scheme == "auth-math" {
+                let hex = url.lastPathComponent
+                let tex = decodeHex(hex)
+                if !tex.isEmpty {
+                    let rendered = MathTypesetter.render(tex: tex, fontSize: fontSize * 1.04, display: false, isDark: isDark)
+                    let baseline = -(rendered.descent - fontSize * 0.22)
+                    result = result + Text(Image(nsImage: rendered.image)).baselineOffset(baseline)
+                }
+            } else if let url = run.link, url.isFileURL {
+                let slice = AttributedString(attr[run.range])
                 let icon = FileTypeIcon.forExtension(url.pathExtension)
                 result = result + Text(Image(systemName: icon.symbol)).foregroundStyle(icon.color) + Text("\u{2009}") + Text(slice)
             } else {
+                let slice = AttributedString(attr[run.range])
                 result = result + Text(slice)
             }
         }
         return result
+    }
+
+    private static func decodeHex(_ hex: String) -> String {
+        var bytes: [UInt8] = []
+        bytes.reserveCapacity(hex.count / 2)
+        var i = hex.startIndex
+        while i < hex.endIndex {
+            let next = hex.index(i, offsetBy: 2, limitedBy: hex.endIndex) ?? hex.endIndex
+            if next > i, let b = UInt8(hex[i..<next], radix: 16) {
+                bytes.append(b)
+            }
+            i = next
+        }
+        return String(decoding: bytes, as: UTF8.self)
     }
 
     /// Opens `file://` chips (⌥-click reveals in Finder); other links use the system handler.
@@ -212,17 +263,59 @@ enum FileChipResolver {
 }
 
 /// Bounded, cached basename → paths index of a workspace (skips VCS/build/dependency folders).
+/// Strictly non-blocking on the main thread: cache misses trigger an async background walk.
 final class WorkspaceFileIndex: @unchecked Sendable {
     static let shared = WorkspaceFileIndex()
     private let lock = NSLock()
-    private var entries: [String: (built: Date, map: [String: [String]])] = [:]
+    private var entries: [String: (built: Date, version: Int, map: [String: [String]])] = [:]
+    private var inFlight: Set<String> = []
     private static let skip: Set<String> = [".git", "node_modules", ".build", "build", "DerivedData", "Pods", ".venv", "venv",
                                             "__pycache__", "dist", ".next", "target", ".swiftpm", ".idea", ".vscode"]
 
+    func version(for workspace: String) -> Int {
+        lock.lock(); defer { lock.unlock() }
+        return entries[workspace]?.version ?? 0
+    }
+
+    /// Always returns immediately without blocking the caller; refreshes stale/missing indexes in the background.
     func index(for workspace: String) -> [String: [String]] {
+        let now = Date()
         lock.lock()
-        if let e = entries[workspace], Date().timeIntervalSince(e.built) < 20 { lock.unlock(); return e.map }
+        let existing = entries[workspace]
+        let isFresh = existing.map { now.timeIntervalSince($0.built) < 20 } ?? false
+        let alreadyScanning = inFlight.contains(workspace)
+        if !isFresh && !alreadyScanning {
+            inFlight.insert(workspace)
+            lock.unlock()
+            DispatchQueue.global(qos: .utility).async { [weak self] in
+                self?.rebuildInBackground(workspace)
+            }
+            return existing?.map ?? [:]
+        }
         lock.unlock()
+        return existing?.map ?? [:]
+    }
+
+    /// Synchronous scan helper used by background workers and self-tests.
+    func indexSync(for workspace: String) -> [String: [String]] {
+        let map = Self.scan(workspace: workspace)
+        lock.lock()
+        let nextVer = (entries[workspace]?.version ?? 0) + 1
+        entries[workspace] = (Date(), nextVer, map)
+        lock.unlock()
+        return map
+    }
+
+    private func rebuildInBackground(_ workspace: String) {
+        let map = Self.scan(workspace: workspace)
+        lock.lock()
+        let nextVer = (entries[workspace]?.version ?? 0) + 1
+        entries[workspace] = (Date(), nextVer, map)
+        inFlight.remove(workspace)
+        lock.unlock()
+    }
+
+    private static func scan(workspace: String) -> [String: [String]] {
         var map: [String: [String]] = [:]
         let root = URL(fileURLWithPath: workspace)
         if let en = FileManager.default.enumerator(at: root, includingPropertiesForKeys: [.isDirectoryKey],
@@ -239,9 +332,6 @@ final class WorkspaceFileIndex: @unchecked Sendable {
             }
         }
         for k in map.keys { map[k]!.sort { $0.count < $1.count } } // shallowest match first
-        lock.lock()
-        entries[workspace] = (Date(), map)
-        lock.unlock()
         return map
     }
 }
@@ -367,6 +457,10 @@ enum InlineMath {
     }
 
     private static func wrap(_ tex: String) -> String {
+        if MathSyntaxDetector.needs2DRender(tex) {
+            let hex = tex.utf8.map { String(format: "%02x", $0) }.joined()
+            return String(InlineMarkdown.math2DOpen) + hex + String(InlineMarkdown.math2DClose)
+        }
         let converted = convert(tex)
         var escaped = ""
         for ch in converted {

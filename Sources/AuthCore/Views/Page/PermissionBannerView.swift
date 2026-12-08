@@ -9,26 +9,52 @@ struct PermissionBannerView: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
             HStack(spacing: 8) {
-                Image(systemName: "exclamationmark.shield.fill")
+                Image(systemName: request.isUserQuestion ? "questionmark.bubble.fill" : "exclamationmark.shield.fill")
                     .font(.system(size: 15))
-                    .foregroundStyle(Theme.warning)
+                    .foregroundStyle(request.isUserQuestion ? Theme.accent : Theme.warning)
                 VStack(alignment: .leading, spacing: 2) {
-                    Text("\(request.provider.displayName) wants to \(verb)")
+                    Text(request.isUserQuestion ? "\(request.provider.displayName) has a question" : "\(request.provider.displayName) wants to \(verb)")
                         .font(.system(size: 13, weight: .semibold))
                         .foregroundStyle(Theme.textPrimary)
                     Text(request.title)
                         .font(.system(size: 12.5))
                         .foregroundStyle(Theme.textSecondary)
-                        .lineLimit(2)
+                        .lineLimit(4)
                 }
                 Spacer()
-                if let kind = request.kind {
+                if request.isUserQuestion {
+                    Text("Question")
+                        .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
+                        .foregroundStyle(Theme.accent)
+                        .padding(.horizontal, 6).padding(.vertical, 2)
+                        .background(Capsule().fill(Theme.accent.opacity(0.14)))
+                } else if let kind = request.kind {
                     Text(kind)
                         .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
                         .foregroundStyle(Theme.warning)
                         .padding(.horizontal, 6).padding(.vertical, 2)
                         .background(Capsule().fill(Theme.warningFill))
                 }
+            }
+            if let warning = request.securityWarning, !warning.isEmpty {
+                HStack(alignment: .top, spacing: 6) {
+                    Image(systemName: "exclamationmark.octagon.fill")
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(Theme.danger)
+                        .padding(.top, 1)
+                    Text(warning)
+                        .font(.system(size: 11.5, weight: .medium))
+                        .foregroundStyle(Theme.danger)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                .padding(8)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(RoundedRectangle(cornerRadius: 7, style: .continuous).fill(Theme.danger.opacity(0.10)))
+            }
+            if request.hasUnverifiablePaths {
+                Text("Argument paths could not be fully verified statically — review before approving.")
+                    .font(.system(size: 11))
+                    .foregroundStyle(Theme.warning)
             }
             if let detail = request.detail {
                 Text(detail)

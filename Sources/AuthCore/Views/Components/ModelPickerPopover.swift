@@ -1,9 +1,10 @@
 import AppKit
 import SwiftUI
 
-/// One trigger for Agent + Model + Thinking/Effort (replaces the three native `Menu` pills in the composer).
+/// Borderless Antigravity-style model & effort trigger in the composer.
 struct UnifiedAgentModelPicker: View {
     @EnvironmentObject var controller: WorkspaceController
+    @EnvironmentObject var session: WindowSession
     @EnvironmentObject var agents: AgentManager
     let agent: AgentProvider
     let model: String?
@@ -11,47 +12,64 @@ struct UnifiedAgentModelPicker: View {
     var onSelectAgent: (AgentProvider) -> Void
     var onSelectModel: (String) -> Void
     var onSelectEffort: (String) -> Void
+    var onSelectChoice: ((AgentProvider, String?, String?) -> Void)? = nil
 
     @State private var open = false
+    @State private var hovering = false
 
     var body: some View {
         let cat = agents.catalog(agent)
-        let modelName = cat.modelOption?.displayName(for: model ?? cat.modelOption?.currentValue)
+        let effectiveModel = model ?? cat.modelOption?.currentValue
+        let modelName = cat.modelOption?.displayName(for: effectiveModel)
         let effortName = cat.effortOption?.displayName(for: effort ?? cat.effortOption?.currentValue)
+
         Button { open.toggle() } label: {
             HStack(spacing: 6) {
-                AgentIconView(provider: agent, size: 13)
+                ModelIconView(provider: agent, modelValue: effectiveModel, modelName: modelName, size: 13)
                 Text(modelName ?? agent.displayName)
-                    .font(.system(size: 11.5, weight: .semibold))
+                    .font(Theme.font(12.5, weight: .medium))
                     .foregroundStyle(Theme.textPrimary)
                     .lineLimit(1)
                 if let effortName {
-                    Circle().fill(Theme.textTertiary).frame(width: 2.5, height: 2.5)
                     Text(EffortLabel.short(effortName))
-                        .font(.system(size: 11, weight: .medium))
+                        .font(Theme.font(12, weight: .regular))
                         .foregroundStyle(Theme.textSecondary)
                         .lineLimit(1)
                 }
-                Image(systemName: "chevron.up.chevron.down")
-                    .font(.system(size: 9, weight: .semibold))
+                Image(systemName: "chevron.down")
+                    .font(.system(size: 8.5, weight: .semibold))
                     .foregroundStyle(Theme.textTertiary)
             }
             .fixedSize()
-            .popoverTrigger(isOpen: open)
+            .padding(.horizontal, 7)
+            .padding(.vertical, 4)
+            .background(
+                RoundedRectangle(cornerRadius: 6, style: .continuous)
+                    .fill(hovering || open ? Theme.popoverHover : .clear)
+            )
+            .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
+        .onHover { hovering = $0 }
         .help("\(agent.displayName) · \(modelName ?? "model") · \(effortName ?? "default effort")")
         .popover(isPresented: $open, arrowEdge: .top) {
-            AuthPopoverContainer(width: 316, padding: 8) {
-                ModelPickerPopover(agent: agent, model: model, effort: effort,
-                                   onSelectAgent: onSelectAgent,
-                                   onSelectModel: { onSelectModel($0); open = false },
-                                   onSelectEffort: onSelectEffort,
-                                   onClose: { open = false })
-                    .environmentObject(controller)
-                    .environmentObject(agents)
+            AuthPopoverContainer(width: 338, padding: 8) {
+                ModelPickerPopover(
+                    agent: agent,
+                    model: model,
+                    effort: effort,
+                    onSelectAgent: onSelectAgent,
+                    onSelectModel: onSelectModel,
+                    onSelectEffort: onSelectEffort,
+                    onSelectChoice: onSelectChoice,
+                    onClose: { open = false }
+                )
+                .environmentObject(controller)
+                .environmentObject(session)
+                .environmentObject(agents)
             }
         }
+        .id("composer-agent-picker")
     }
 }
 
@@ -69,10 +87,10 @@ enum EffortLabel {
     }
 }
 
-/// Popover body: provider tabs, scrollable model list, inline Thinking/Effort segments, sign-in/reconnect footer.
-/// Keyboard: ↑/↓ move, Return selects, ←/→ change effort, Tab switches provider, Esc closes.
+/// Unified Antigravity-style model selector across Antigravity and Claude, with inline effort drill-down and View Usage.
 struct ModelPickerPopover: View {
     @EnvironmentObject var controller: WorkspaceController
+    @EnvironmentObject var session: WindowSession
     @EnvironmentObject var agents: AgentManager
     let agent: AgentProvider
     let model: String?
@@ -80,155 +98,329 @@ struct ModelPickerPopover: View {
     var onSelectAgent: (AgentProvider) -> Void
     var onSelectModel: (String) -> Void
     var onSelectEffort: (String) -> Void
+    var onSelectChoice: ((AgentProvider, String?, String?) -> Void)? = nil
     var onClose: () -> Void
 
+    struct FlatItem: Identifiable {
+        let provider: AgentProvider
+        let choice: AgentConfigChoice
+        var id: String { "\(provider.rawValue)::\(choice.value)" }
+    }
+
     @State private var highlighted: Int?
+    @State private var effortDrill: FlatItem?
+    @State private var showAllClaude = false
     @FocusState private var focused: Bool
 
+    private static let primaryClaudeValues: Set<String> = ["default", "opus", "fable", "sonnet", "haiku"]
+
     var body: some View {
-        let cat = agents.catalog(agent)
-        let models = cat.modelOption?.options ?? []
-        let currentModel = model ?? cat.modelOption?.currentValue
-        VStack(alignment: .leading, spacing: 6) {
-            providerTabs
-            providerSubtitle
-
-            PopoverDivider()
-            PopoverSectionHeader(title: "Model")
-            if models.isEmpty {
-                HStack(spacing: 8) {
-                    if agents.state(agent) == .starting { ProgressView().controlSize(.small) }
-                    Text(emptyText)
-                        .font(.system(size: 12))
-                        .foregroundStyle(Theme.textTertiary)
-                }
-                .padding(.horizontal, 10).padding(.vertical, 8)
+        let items = visibleItems
+        VStack(alignment: .leading, spacing: 2) {
+            if let drill = effortDrill {
+                effortSubpage(for: drill)
             } else {
-                ScrollViewReader { proxy in
-                    ScrollView(.vertical) {
-                        VStack(spacing: 1) {
-                            ForEach(Array(models.enumerated()), id: \.element.id) { idx, choice in
-                                PopoverRow(title: choice.name,
-                                           subtitle: choice.description ?? ModelTagline.tagline(for: choice),
-                                           isSelected: choice.value == currentModel,
-                                           isHighlighted: highlighted == idx,
-                                           action: { onSelectModel(choice.value) })
-                                    .id(idx)
-                            }
-                        }
-                    }
-                    .frame(maxHeight: min(260, CGFloat(models.count) * 50))
-                    .onChange(of: highlighted) { _, h in if let h { withAnimation(.easeOut(duration: 0.1)) { proxy.scrollTo(h) } } }
-                }
+                mainModelList(items: items)
             }
-
-            if let effortOption = cat.effortOption, !effortOption.options.isEmpty {
-                PopoverDivider()
-                effortBar(effortOption)
-            }
-
-            footer
         }
         .focusable()
         .focused($focused)
         .focusEffectDisabled()
         .onAppear {
             focused = true
-            agents.ensureCatalog(agent)
+            for p in AgentProvider.allCases where agents.catalog(p).configOptions.isEmpty {
+                agents.ensureCatalog(p)
+            }
         }
-        .onKeyPress(.downArrow) { move(+1, count: models.count); return .handled }
-        .onKeyPress(.upArrow) { move(-1, count: models.count); return .handled }
-        .onKeyPress(.return) {
-            if let h = highlighted, models.indices.contains(h) { onSelectModel(models[h].value) } else { onClose() }
+        .onKeyPress(.downArrow) {
+            guard effortDrill == nil else { return .ignored }
+            move(+1, count: items.count)
             return .handled
         }
-        .onKeyPress(.leftArrow) { stepEffort(-1); return .handled }
-        .onKeyPress(.rightArrow) { stepEffort(+1); return .handled }
-        .onKeyPress(.tab) { switchProvider(); return .handled }
-        .onKeyPress(.escape) { onClose(); return .handled }
+        .onKeyPress(.upArrow) {
+            guard effortDrill == nil else { return .ignored }
+            move(-1, count: items.count)
+            return .handled
+        }
+        .onKeyPress(.return) {
+            if effortDrill != nil {
+                effortDrill = nil
+                onClose()
+                return .handled
+            }
+            if let h = highlighted, items.indices.contains(h) {
+                pickModel(items[h])
+            } else {
+                onClose()
+            }
+            return .handled
+        }
+        .onKeyPress(.leftArrow) {
+            if effortDrill != nil {
+                effortDrill = nil
+                return .handled
+            }
+            stepEffort(-1)
+            return .handled
+        }
+        .onKeyPress(.rightArrow) {
+            if effortDrill == nil, let h = highlighted, items.indices.contains(h) {
+                if let eOpt = agents.catalog(items[h].provider).effortOption, !eOpt.options.isEmpty {
+                    effortDrill = items[h]
+                    return .handled
+                }
+            }
+            stepEffort(+1)
+            return .handled
+        }
+        .onKeyPress(.escape) {
+            if effortDrill != nil {
+                effortDrill = nil
+            } else {
+                onClose()
+            }
+            return .handled
+        }
     }
 
-    // MARK: Sections
+    // MARK: Main List
 
-    private var providerTabs: some View {
-        HStack(spacing: 4) {
-            ForEach(AgentProvider.allCases) { p in
-                let selected = p == agent
-                Button { if !selected { highlighted = nil; onSelectAgent(p) } } label: {
-                    HStack(spacing: 6) {
-                        AgentIconView(provider: p, size: 13)
-                        Text(p.displayName).font(.system(size: 12, weight: selected ? .semibold : .medium))
-                        AgentStatusDot(state: agents.state(p), size: 6)
+    @ViewBuilder
+    private func mainModelList(items: [FlatItem]) -> some View {
+        let agyModels = antigravityItems
+        let claudeModels = claudeItems
+        let allClaudeCount = agents.catalog(.claude).modelOption?.options.count ?? 0
+
+        Text("Model")
+            .font(Theme.font(12, weight: .medium))
+            .foregroundStyle(Theme.textSecondary)
+            .padding(.horizontal, 10)
+            .padding(.top, 4)
+            .padding(.bottom, 4)
+
+        if agyModels.isEmpty && claudeModels.isEmpty {
+            HStack(spacing: 8) {
+                if agents.state(agent) == .starting { ProgressView().controlSize(.small) }
+                Text(emptyText(for: agent))
+                    .font(Theme.font(12.5))
+                    .foregroundStyle(Theme.textTertiary)
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 10)
+        } else {
+            ScrollViewReader { proxy in
+                ScrollView(.vertical) {
+                    VStack(alignment: .leading, spacing: 1) {
+                        ForEach(Array(agyModels.enumerated()), id: \.element.id) { idx, item in
+                            modelRow(item: item, globalIndex: idx)
+                                .id(idx)
+                        }
+
+                        if !agyModels.isEmpty && !claudeModels.isEmpty {
+                            PopoverDivider()
+                        }
+
+                        if !claudeModels.isEmpty {
+                            HStack(spacing: 6) {
+                                Text("Claude")
+                                    .font(Theme.font(11.5, weight: .medium))
+                                    .foregroundStyle(Theme.textTertiary)
+                                if let label = agents.accountLabels[.claude] {
+                                    Text("· \(label)")
+                                        .font(Theme.font(11))
+                                        .foregroundStyle(Theme.textTertiary)
+                                }
+                                Spacer()
+                            }
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 4)
+
+                            let offset = agyModels.count
+                            ForEach(Array(claudeModels.enumerated()), id: \.element.id) { idx, item in
+                                modelRow(item: item, globalIndex: offset + idx)
+                                    .id(offset + idx)
+                            }
+
+                            if allClaudeCount > claudeModels.count && !showAllClaude {
+                                Button {
+                                    withAnimation(.easeOut(duration: 0.14)) { showAllClaude = true }
+                                } label: {
+                                    HStack(spacing: 6) {
+                                        Text("More Claude models (\(allClaudeCount - claudeModels.count))")
+                                            .font(Theme.font(12))
+                                            .foregroundStyle(Theme.textTertiary)
+                                        Spacer()
+                                        Image(systemName: "chevron.down")
+                                            .font(.system(size: 9.5, weight: .semibold))
+                                            .foregroundStyle(Theme.textTertiary)
+                                    }
+                                    .padding(.horizontal, 10)
+                                    .padding(.vertical, 6)
+                                    .contentShape(Rectangle())
+                                }
+                                .buttonStyle(.plain)
+                            }
+                        }
                     }
-                    .foregroundStyle(selected ? Theme.textPrimary : Theme.textSecondary)
-                    .frame(maxWidth: .infinity)
-                    .padding(.vertical, 7)
-                    .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(selected ? Theme.popoverSelected : Theme.subtleFill))
-                    .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous)
-                        .strokeBorder(selected ? Theme.agentColor(p).opacity(0.45) : .clear, lineWidth: 1))
-                    .contentShape(Rectangle())
+                }
+                .frame(maxHeight: 330)
+                .onChange(of: highlighted) { _, h in
+                    if let h { withAnimation(.easeOut(duration: 0.1)) { proxy.scrollTo(h) } }
+                }
+            }
+        }
+
+        statusFooter
+
+        PopoverDivider()
+        Button {
+            onClose()
+            DispatchQueue.main.async { session.showUsageModal = true }
+        } label: {
+            HStack(spacing: 9) {
+                Image(systemName: "gauge.with.needle")
+                    .font(.system(size: 13.5, weight: .medium))
+                    .foregroundStyle(Theme.textSecondary)
+                    .frame(width: 16)
+                Text("View Usage")
+                    .font(Theme.font(13, weight: .medium))
+                    .foregroundStyle(Theme.textPrimary)
+                Spacer()
+                Image(systemName: "chevron.right")
+                    .font(.system(size: 10, weight: .semibold))
+                    .foregroundStyle(Theme.textTertiary)
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 7)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(HoverRowButtonStyle())
+    }
+
+    private func modelRow(item: FlatItem, globalIndex: Int) -> some View {
+        let cat = agents.catalog(item.provider)
+        let activeModel = (item.provider == agent ? model : controller.defaultModel(for: item.provider))
+            ?? cat.modelOption?.currentValue
+        let isSelected = (item.provider == agent) && (item.choice.value == activeModel)
+        let activeEffortVal = (item.provider == agent ? effort : controller.defaultEffort(for: item.provider))
+            ?? cat.effortOption?.currentValue
+        let effortName = cat.effortOption?.displayName(for: activeEffortVal)
+        let hasEffort = (cat.effortOption?.options.isEmpty == false)
+
+        return HStack(spacing: 9) {
+            Button {
+                pickModel(item)
+            } label: {
+                HStack(spacing: 9) {
+                    ModelIconView(provider: item.provider, modelValue: item.choice.value, modelName: item.choice.name, size: 15)
+                    Text(item.choice.name)
+                        .font(Theme.font(13, weight: isSelected ? .semibold : .medium))
+                        .foregroundStyle(Theme.textPrimary)
+                        .lineLimit(1)
+                    if let effortName {
+                        Text(effortName)
+                            .font(Theme.font(12.5, weight: .regular))
+                            .foregroundStyle(Theme.textSecondary)
+                            .lineLimit(1)
+                    }
+                    Spacer(minLength: 4)
+                }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+
+            if isSelected {
+                Image(systemName: "checkmark")
+                    .font(.system(size: 11, weight: .bold))
+                    .foregroundStyle(Theme.textPrimary)
+            }
+
+            if hasEffort {
+                Button {
+                    withAnimation(.easeOut(duration: 0.14)) { effortDrill = item }
+                } label: {
+                    Image(systemName: "chevron.right")
+                        .font(.system(size: 10, weight: .semibold))
+                        .foregroundStyle(Theme.textTertiary)
+                        .frame(width: 20, height: 22)
+                        .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
-                .help("\(p.displayName): \(agents.state(p).label)")
+                .help("Choose thinking / effort level")
             }
         }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 7)
+        .background(
+            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                .fill(isSelected ? Theme.popoverSelected : (highlighted == globalIndex ? Theme.popoverHover : .clear))
+        )
+        .onHover { inside in
+            if inside { highlighted = globalIndex } else if highlighted == globalIndex { highlighted = nil }
+        }
+        .help(item.choice.description ?? item.choice.name)
     }
 
-    private var providerSubtitle: some View {
-        let parts = [agents.accountLabels[agent], agents.serverInfoLabels[agent]].compactMap { $0 }
-        let text = parts.isEmpty ? agents.state(agent).label : parts.joined(separator: " · ")
-        return Text(text)
-            .font(.system(size: 11))
-            .foregroundStyle(Theme.textTertiary)
-            .lineLimit(1)
-            .padding(.horizontal, 4)
-    }
+    // MARK: Effort Drill-Down
 
-    private func effortBar(_ option: AgentConfigOption) -> some View {
-        let current = effort ?? option.currentValue
-        let label = option.category == "thought_level" || agent == .antigravity ? "Thinking" : "Effort"
-        return HStack(spacing: 8) {
-            Text(label)
-                .font(.system(size: 11, weight: .semibold))
-                .foregroundStyle(Theme.textTertiary)
-                .fixedSize()
-            HStack(spacing: 2) {
-                ForEach(option.options) { choice in
-                    let selected = choice.value == current
-                    Button { onSelectEffort(choice.value) } label: {
-                        Text(EffortLabel.short(choice.name))
-                            .font(.system(size: 10.5, weight: selected ? .semibold : .medium))
-                            .lineLimit(1)
-                            .minimumScaleFactor(0.8)
-                            .foregroundStyle(selected ? Color.white : Theme.textSecondary)
-                            .frame(maxWidth: .infinity)
-                            .padding(.vertical, 4)
-                            .background(RoundedRectangle(cornerRadius: 6, style: .continuous).fill(selected ? Theme.accent : .clear))
-                            .contentShape(Rectangle())
-                    }
-                    .buttonStyle(.plain)
-                    .help(choice.description ?? choice.name)
+    @ViewBuilder
+    private func effortSubpage(for item: FlatItem) -> some View {
+        let cat = agents.catalog(item.provider)
+        let effortOpt = cat.effortOption
+        let choices = effortOpt?.options ?? []
+        let current = (item.provider == agent ? effort : controller.defaultEffort(for: item.provider))
+            ?? effortOpt?.currentValue
+
+        Button {
+            withAnimation(.easeOut(duration: 0.14)) { effortDrill = nil }
+        } label: {
+            HStack(spacing: 6) {
+                Image(systemName: "chevron.left")
+                    .font(.system(size: 10, weight: .bold))
+                ModelIconView(provider: item.provider, modelValue: item.choice.value, modelName: item.choice.name, size: 13)
+                Text(item.choice.name)
+                    .font(Theme.font(12.5, weight: .semibold))
+                    .lineLimit(1)
+                Spacer()
+            }
+            .foregroundStyle(Theme.textSecondary)
+            .padding(.horizontal, 10)
+            .padding(.vertical, 6)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+
+        PopoverDivider()
+
+        ForEach(choices) { choice in
+            let isSelected = choice.value == current
+            PopoverRow(
+                title: choice.name,
+                subtitle: choice.description,
+                isSelected: isSelected,
+                action: {
+                    pickModelAndEffort(item, effortValue: choice.value)
                 }
-            }
-            .padding(2)
-            .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(Theme.subtleFill))
+            )
         }
-        .padding(.horizontal, 4)
     }
 
-    @ViewBuilder private var footer: some View {
+    // MARK: Status Footer
+
+    @ViewBuilder
+    private var statusFooter: some View {
         let state = agents.state(agent)
         switch state {
         case .authNeeded:
             PopoverDivider()
-            PopoverRow(title: "Sign in to \(agent.displayName)…", subtitle: "Opens the sign-in flow, then reconnects",
+            PopoverRow(title: "Sign in to \(agent.displayName)…", subtitle: "Opens sign-in flow, then reconnects",
                        action: { onClose(); controller.signIn(agent) }) {
                 Image(systemName: "person.crop.circle.badge.exclamationmark").foregroundStyle(Theme.warning)
             }
-        case .error, .notStarted:
+        case .error:
             PopoverDivider()
-            PopoverRow(title: state == .notStarted ? "Connect" : "Reconnect", subtitle: state == .notStarted ? nil : state.label,
-                       action: { if state == .notStarted { agents.ensureCatalog(agent) } else { controller.restartAgent(agent) } }) {
+            PopoverRow(title: "Reconnect \(agent.displayName)", subtitle: state.label,
+                       action: { controller.restartAgent(agent) }) {
                 Image(systemName: "arrow.clockwise").foregroundStyle(Theme.textSecondary)
             }
         case .missing:
@@ -237,15 +429,64 @@ struct ModelPickerPopover: View {
                        action: { onClose(); AppDelegate.shared?.showSettings(nil) }) {
                 Image(systemName: "exclamationmark.triangle").foregroundStyle(Theme.danger)
             }
-        case .ready, .starting:
+        case .ready, .starting, .notStarted:
             EmptyView()
         }
     }
 
-    // MARK: Keyboard
+    // MARK: Data & Actions
 
-    private var emptyText: String {
-        switch agents.state(agent) {
+    private var antigravityItems: [FlatItem] {
+        (agents.catalog(.antigravity).modelOption?.options ?? []).map {
+            FlatItem(provider: .antigravity, choice: $0)
+        }
+    }
+
+    private var claudeItems: [FlatItem] {
+        let all = agents.catalog(.claude).modelOption?.options ?? []
+        let filtered: [AgentConfigChoice]
+        if showAllClaude || all.count <= 6 {
+            filtered = all
+        } else {
+            let primary = all.filter { Self.primaryClaudeValues.contains($0.value) }
+            filtered = primary.isEmpty ? Array(all.prefix(5)) : primary
+        }
+        return filtered.map { FlatItem(provider: .claude, choice: $0) }
+    }
+
+    private var visibleItems: [FlatItem] {
+        antigravityItems + claudeItems
+    }
+
+    private func pickModel(_ item: FlatItem) {
+        let eff = (item.provider == agent ? effort : controller.defaultEffort(for: item.provider))
+            ?? agents.catalog(item.provider).effortOption?.currentValue
+        if let onSelectChoice {
+            onSelectChoice(item.provider, item.choice.value, eff)
+        } else {
+            if item.provider != agent { onSelectAgent(item.provider) }
+            controller.rememberComposerChoice(agent: item.provider, model: item.choice.value, effort: eff)
+            DispatchQueue.main.async { onSelectModel(item.choice.value) }
+        }
+        onClose()
+    }
+
+    private func pickModelAndEffort(_ item: FlatItem, effortValue: String) {
+        if let onSelectChoice {
+            onSelectChoice(item.provider, item.choice.value, effortValue)
+        } else {
+            if item.provider != agent { onSelectAgent(item.provider) }
+            controller.rememberComposerChoice(agent: item.provider, model: item.choice.value, effort: effortValue)
+            DispatchQueue.main.async {
+                onSelectModel(item.choice.value)
+                onSelectEffort(effortValue)
+            }
+        }
+        onClose()
+    }
+
+    private func emptyText(for p: AgentProvider) -> String {
+        switch agents.state(p) {
         case .missing: return "Agent not installed"
         case .authNeeded: return "Sign in to load models"
         case .error: return "Couldn't load models"
@@ -266,12 +507,15 @@ struct ModelPickerPopover: View {
         let next = clamp(idx + delta, 0, option.options.count - 1)
         if next != idx { onSelectEffort(option.options[next].value) }
     }
+}
 
-    private func switchProvider() {
-        let all = AgentProvider.allCases
-        let i = all.firstIndex(of: agent) ?? 0
-        highlighted = nil
-        onSelectAgent(all[(i + 1) % all.count])
+private struct HoverRowButtonStyle: ButtonStyle {
+    @State private var hovering = false
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .background(RoundedRectangle(cornerRadius: 8, style: .continuous)
+                .fill(configuration.isPressed || hovering ? Theme.popoverHover : .clear))
+            .onHover { hovering = $0 }
     }
 }
 
@@ -295,6 +539,7 @@ enum ModelTagline {
 /// Agent status card: state, account, binary path + Connect / Restart / Sign in / Settings.
 struct AgentStatusPopover: View {
     @EnvironmentObject var controller: WorkspaceController
+    @EnvironmentObject var session: WindowSession
     @EnvironmentObject var agents: AgentManager
     let provider: AgentProvider
     var onClose: () -> Void
@@ -305,17 +550,17 @@ struct AgentStatusPopover: View {
             HStack(spacing: 8) {
                 AgentIconView(provider: provider, size: 16)
                 VStack(alignment: .leading, spacing: 1) {
-                    Text(provider.displayName).font(.system(size: 12.5, weight: .semibold)).foregroundStyle(Theme.textPrimary)
+                    Text(provider.displayName).font(Theme.font(12.5, weight: .semibold)).foregroundStyle(Theme.textPrimary)
                     HStack(spacing: 5) {
                         AgentStatusDot(state: state, size: 6)
-                        Text(state.label).font(.system(size: 11)).foregroundStyle(Theme.textSecondary).lineLimit(2)
+                        Text(state.label).font(Theme.font(11)).foregroundStyle(Theme.textSecondary).lineLimit(2)
                     }
                 }
             }
             .padding(.horizontal, 8).padding(.vertical, 6)
             ForEach([agents.accountLabels[provider], agents.serverInfoLabels[provider], agents.resolvedPaths[provider]].compactMap { $0 }, id: \.self) { line in
                 Text(line)
-                    .font(.system(size: 11))
+                    .font(Theme.font(11))
                     .foregroundStyle(Theme.textTertiary)
                     .lineLimit(1)
                     .truncationMode(.middle)
@@ -350,6 +595,7 @@ struct AgentStatusPopover: View {
 /// Default agent for new root blocks (toolbar pill).
 struct AgentChooserPopover: View {
     @EnvironmentObject var controller: WorkspaceController
+    @EnvironmentObject var session: WindowSession
     @EnvironmentObject var agents: AgentManager
     var onClose: () -> Void
 
@@ -359,8 +605,8 @@ struct AgentChooserPopover: View {
             ForEach(AgentProvider.allCases) { p in
                 PopoverRow(title: p.displayName,
                            subtitle: agents.accountLabels[p] ?? agents.serverInfoLabels[p] ?? agents.state(p).label,
-                           isSelected: p == controller.composerAgent,
-                           action: { controller.setCanvasDefaultAgent(p); onClose() }) {
+                           isSelected: p == session.composerAgent,
+                           action: { session.setCanvasDefaultAgent(p); onClose() }) {
                     ZStack(alignment: .bottomTrailing) {
                         AgentIconView(provider: p, size: 16)
                         AgentStatusDot(state: agents.state(p), size: 6)
@@ -377,6 +623,7 @@ struct AgentChooserPopover: View {
 /// System / Dark / Light.
 struct ThemePickerPopover: View {
     @EnvironmentObject var controller: WorkspaceController
+    @EnvironmentObject var session: WindowSession
     var onClose: () -> Void
 
     var body: some View {

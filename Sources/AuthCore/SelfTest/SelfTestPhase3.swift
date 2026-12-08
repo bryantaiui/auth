@@ -97,8 +97,8 @@ extension SelfTestRunner {
         let worldAfter = TreeLayoutEngine.screenToWorld(anchor, v)
         t.check(abs(worldBefore.x - worldAfter.x) < 1e-9 && abs(worldBefore.y - worldAfter.y) < 1e-9,
                 "pinch zoom keeps the world point under the cursor fixed")
-        t.check(TreeLayoutEngine.zoom(v, to: 9, anchor: anchor).scale == 1.8 && TreeLayoutEngine.zoom(v, to: 0.01, anchor: anchor).scale == 0.25,
-                "scale clamped to 0.25 … 1.80")
+        t.check(TreeLayoutEngine.zoom(v, to: 9, anchor: anchor).scale == 3.0 && TreeLayoutEngine.zoom(v, to: 0.01, anchor: anchor).scale == 0.10,
+                "scale clamped to 0.10 … 3.00")
 
         t.begin("Phase 3 — variable-height cards")
         let tallHeights: [UUID: CGFloat] = [a.id: 520, b.id: 340]
@@ -118,9 +118,9 @@ extension SelfTestRunner {
         var w0 = BlockNode(position: .zero, agent: .antigravity, promptText: "w")
         t.check(TreeLayoutEngine.width(for: w0) == 360, "default card width is 360")
         w0.customWidth = 10
-        t.check(TreeLayoutEngine.width(for: w0) == 280, "width clamps up to 280")
+        t.check(TreeLayoutEngine.width(for: w0) == TreeLayoutEngine.minCardWidth, "width clamps up to the minimum (160)")
         w0.customWidth = 5000
-        t.check(TreeLayoutEngine.width(for: w0) == 840, "width clamps down to 840")
+        t.check(TreeLayoutEngine.width(for: w0) == 5000, "width supports unlimited positive sizes (5000)")
         w0.customWidth = .infinity
         t.check(TreeLayoutEngine.width(for: w0) == 360, "non-finite width falls back to default")
 
@@ -129,7 +129,7 @@ extension SelfTestRunner {
         let left = TreeLayoutEngine.resized(originX: 100, originWidth: 360, deltaX: -50, scale: 1, leftEdge: true)
         t.check(left.width == 410 && left.x == 50 && left.x + Double(left.width) == 460, "left-edge drag keeps the right edge anchored")
         let tooNarrow = TreeLayoutEngine.resized(originX: 0, originWidth: 360, deltaX: 400, scale: 1, leftEdge: true)
-        t.check(tooNarrow.width == 280 && tooNarrow.x == 80, "left-edge drag clamps at 280 and stays anchored")
+        t.check(tooNarrow.width == TreeLayoutEngine.minCardWidth && tooNarrow.x == Double(360 - TreeLayoutEngine.minCardWidth), "left-edge drag clamps at the minimum and stays anchored")
         t.check(TreeLayoutEngine.resized(originX: 0, originWidth: 360, deltaX: .nan, scale: .nan, leftEdge: false).width == 360,
                 "NaN drag deltas are ignored")
 

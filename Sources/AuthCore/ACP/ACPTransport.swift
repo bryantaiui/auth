@@ -13,6 +13,8 @@ final class ACPTransport: @unchecked Sendable {
     var onLine: ((Data) -> Void)?
     /// Called once when the process exits.
     var onExit: ((Int32) -> Void)?
+    /// Called when malformed/non-NDJSON stdout exceeds `maxLineBufferBytes`.
+    var onBufferOverflow: ((Int) -> Void)?
 
     private let process = Process()
     private let stdinPipe = Pipe()
@@ -25,6 +27,7 @@ final class ACPTransport: @unchecked Sendable {
     private var stderrRing: [String] = []
     private var stdinClosed = false
     static let stderrCapacity = 200
+    static let maxLineBufferBytes = 16 * 1024 * 1024
 
     init(executable: String, arguments: [String], environment: [String: String], currentDirectory: URL? = nil) {
         self.executable = executable
@@ -65,7 +68,16 @@ final class ACPTransport: @unchecked Sendable {
             self?.consumeStderr(data)
         }
         process.terminationHandler = { [weak self] p in
-            self?.onExit?(p.terminationStatus)
+            let status = p.terminationStatus
+            // Release readability handlers after a brief drain window so background child
+            // descendants keeping stdout/stderr open cannot hang pipe teardown.
+            DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 0.15) { [weak self] in
+                guard let self else { return }
+                self.stdoutPipe.fileHandleForReading.readabilityHandler = nil
+                self.stderrPipe.fileHandleForReading.readabilityHandler = nil
+                self.flushStdoutRemainder()
+            }
+            self?.onExit?(status)
         }
         try process.run()
     }
@@ -74,6 +86,7 @@ final class ACPTransport: @unchecked Sendable {
 
     private func consumeStdout(_ data: Data) {
         var lines: [Data] = []
+        var overflowBytes = 0
         lock.lock()
         lineBuffer.append(data)
         while let nl = lineBuffer.firstIndex(of: 0x0A) {
@@ -81,8 +94,15 @@ final class ACPTransport: @unchecked Sendable {
             lineBuffer.removeSubrange(lineBuffer.startIndex...nl)
             if let trimmed = Self.trim(Data(line)) { lines.append(trimmed) }
         }
+        if lineBuffer.count > Self.maxLineBufferBytes {
+            overflowBytes = lineBuffer.count
+            lineBuffer.removeAll(keepingCapacity: false)
+            stderrRing.append("[Auth] stdout line exceeded 16 MB safety limit (\(overflowBytes) bytes dropped)")
+            if stderrRing.count > Self.stderrCapacity { stderrRing.removeFirst(stderrRing.count - Self.stderrCapacity) }
+        }
         lock.unlock()
         for l in lines { onLine?(l) }
+        if overflowBytes > 0 { onBufferOverflow?(overflowBytes) }
     }
 
     private func flushStdoutRemainder() {

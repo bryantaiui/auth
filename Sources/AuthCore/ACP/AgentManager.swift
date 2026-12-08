@@ -35,8 +35,14 @@ final class AgentManager: ObservableObject {
 
     /// Stream events: (provider, sessionId, update).
     var onSessionUpdate: ((AgentProvider, String, JSONValue) -> Void)?
+    var onPromptUsage: ((AgentProvider, String, JSONValue) -> Void)?
+    var onRateLimitEvent: ((AgentProvider, String, JSONValue) -> Void)?
     var onPermissionRequest: ((PendingPermissionRequest) -> Void)?
     var onAgentExited: ((AgentProvider) -> Void)?
+
+    /// Spawns on-demand + tracks last activity timestamp per provider for idle sleep.
+    var onCatalogUpdated: (([AgentProvider: AgentCatalog]) -> Void)?
+    private(set) var lastActivityAt: [AgentProvider: Date] = [:]
 
     private var clients: [AgentProvider: ACPClient] = [:]
     private var startTasks: [AgentProvider: Task<ACPClient, Error>] = [:]
@@ -77,7 +83,34 @@ final class AgentManager: ObservableObject {
 
     // MARK: Client lifecycle
 
+    func preloadCachedCatalogs(_ cached: [AgentProvider: AgentCatalog]) {
+        for (p, cat) in cached where (catalogs[p]?.configOptions.isEmpty ?? true) {
+            catalogs[p] = cat
+        }
+    }
+
+    func touchActivity(_ p: AgentProvider) {
+        lastActivityAt[p] = Date()
+    }
+
+    /// Puts ACP workers that have been idle longer than `idleSeconds` to sleep, freeing child RAM.
+    func sleepIdleAgents(olderThan idleSeconds: TimeInterval, streamingProviders: Set<AgentProvider>) -> [AgentProvider] {
+        guard idleSeconds > 0 else { return [] }
+        let cutoff = Date().addingTimeInterval(-idleSeconds)
+        var slept: [AgentProvider] = []
+        for p in AgentProvider.allCases {
+            guard clients[p]?.isRunning == true, !streamingProviders.contains(p) else { continue }
+            let last = lastActivityAt[p] ?? Date.distantPast
+            if last < cutoff {
+                terminate(p, wait: false)
+                slept.append(p)
+            }
+        }
+        return slept
+    }
+
     func client(for p: AgentProvider) async throws -> ACPClient {
+        touchActivity(p)
         if let c = clients[p], c.isRunning { return c }
         if let t = startTasks[p] { return try await t.value }
         let task = Task<ACPClient, Error> { @MainActor in try await self.launch(p) }
@@ -244,8 +277,10 @@ final class AgentManager: ObservableObject {
         var cat = sessionCatalogs[sessionId] ?? catalog(p)
 
         func setOption(_ option: AgentConfigOption?, _ value: String?) async {
-            guard let option, let value, option.currentValue != value,
-                  option.options.contains(where: { $0.value == value }) else { return }
+            guard let option, let value, !value.isEmpty else { return }
+            // Never forward an unadvertised `"default"` sentinel to `session/set_config_option`.
+            guard option.options.contains(where: { $0.value == value }),
+                  option.currentValue != value else { return }
             let params: JSONValue = ["sessionId": .string(sessionId), "configId": .string(option.id), "value": .string(value)]
             if let r = try? await c.request("session/set_config_option", params, timeout: 30) {
                 if r["configOptions"]?.array != nil { cat.applyConfigOptions(r["configOptions"]) } else {
@@ -265,10 +300,15 @@ final class AgentManager: ObservableObject {
 
     /// Sends a prompt; returns the stop reason when the turn ends.
     func prompt(_ p: AgentProvider, sessionId: String, text: String) async throws -> String {
+        touchActivity(p)
         let c = try await client(for: p)
         let params: JSONValue = ["sessionId": .string(sessionId), "prompt": [["type": "text", "text": .string(text)]]]
         do {
             let r = try await c.request("session/prompt", params)
+            touchActivity(p)
+            if r["usage"] != nil || r["cost"] != nil {
+                onPromptUsage?(p, sessionId, r)
+            }
             return r["stopReason"]?.string ?? "end_turn"
         } catch let e as ACPError where e.isAuthError {
             states[p] = .authNeeded(e.errorDescription)
@@ -341,6 +381,7 @@ final class AgentManager: ObservableObject {
         if !cat.configOptions.isEmpty { g.configOptions = cat.configOptions }
         if !cat.modes.isEmpty { g.modes = cat.modes; g.currentModeId = cat.currentModeId }
         catalogs[p] = g
+        onCatalogUpdated?(catalogs)
     }
 
     // MARK: Incoming traffic
@@ -360,9 +401,14 @@ final class AgentManager: ObservableObject {
                 if let m = update["currentModeId"]?.string ?? update["modeId"]?.string {
                     sessionCatalogs[sid, default: catalog(p)].currentModeId = m
                 }
+            case "rate_limit_event":
+                onRateLimitEvent?(p, sid, update)
             default: break
             }
             onSessionUpdate?(p, sid, update)
+        case "rate_limit_event", "session/rate_limit_event":
+            let sid = params["sessionId"]?.string ?? ""
+            onRateLimitEvent?(p, sid, params)
         case "auth/status_update":
             switch params["state"]?.string {
             case "unauthenticated": states[p] = .authNeeded(nil)

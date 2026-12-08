@@ -1,6 +1,6 @@
 import Foundation
 
-/// Headless verification suite: `Auth --self-test <phase1|phase2|phase3|phase5|live|all>`.
+/// Headless verification suite: `Auth --self-test <phase1|phase2|phase3|phase5|v2|live|all>`.
 public enum SelfTestRunner {
     final class Context: @unchecked Sendable {
         var passed = 0
@@ -34,7 +34,7 @@ public enum SelfTestRunner {
         let ctx = Context()
         let phases: [String]
         switch phase {
-        case "all": phases = ["phase1", "phase2", "phase3", "phase5"]
+        case "all": phases = ["phase1", "phase2", "phase3", "phase5", "v2", "v3", "v5"]
         default: phases = [phase]
         }
         Task.detached {
@@ -44,9 +44,12 @@ public enum SelfTestRunner {
                 case "phase2": await runPhase2(ctx)
                 case "phase3": runPhase3(ctx)
                 case "phase5": runPhase5(ctx)
+                case "v2": runPhaseV2(ctx)
+                case "v3": runPhaseV3(ctx)
+                case "v5": runPhaseV5(ctx)
                 case "live": await runLive(ctx)
                 default:
-                    print("Unknown self-test phase '\(p)'. Use phase1, phase2, phase3, phase5, live or all.")
+                    print("Unknown self-test phase '\(p)'. Use phase1, phase2, phase3, phase5, v2, v3, v5, live or all.")
                     exit(2)
                 }
             }

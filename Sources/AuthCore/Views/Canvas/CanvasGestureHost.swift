@@ -2,29 +2,40 @@ import AppKit
 import SwiftUI
 
 /// Window-local trackpad monitor bound to a view's bounds. SwiftUI's `MagnifyGesture` and
-/// `ScrollView` fight on macOS, so raw `scrollWheel` / `magnify` events are intercepted here.
-/// The view itself is transparent to clicks (`hitTest` → nil).
+/// `ScrollView` fight on macOS, so raw `scrollWheel` / `magnify` events are intercepted here and
+/// coalesced at display refresh rate (120Hz ProMotion / 60Hz). No `.mouseMoved` monitor is installed
+/// so idle mouse movement uses 0.0% CPU.
 final class TrackpadMonitorView: NSView {
     struct Handlers {
         /// Return true if the scroll event was consumed.
         var scroll: ((NSEvent, CGPoint) -> Bool)?
         /// Return true if the magnify event was consumed.
         var magnify: ((NSEvent, CGPoint) -> Bool)?
-        var pointer: ((CGPoint?) -> Void)?
+        var spaceChanged: ((Bool) -> Void)?
+        var middleDrag: ((CGSize) -> Void)?
     }
 
     var handlers = Handlers()
     var isEnabled = true
     /// When true, scrolls over an embedded NSScrollView (text editors, code blocks) are left alone.
     var yieldsToScrollViews = true
+    let coalescer = DisplayLinkCoalescer()
+
     private var monitor: Any?
+    private var middlePanLast: CGPoint?
 
     override var isFlipped: Bool { true }
     override func hitTest(_ point: NSPoint) -> NSView? { nil }
 
     override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
-        if window != nil { install() } else { uninstall() }
+        if window != nil {
+            coalescer.attach(to: self)
+            install()
+        } else {
+            coalescer.detach()
+            uninstall()
+        }
     }
 
     deinit {
@@ -33,8 +44,10 @@ final class TrackpadMonitorView: NSView {
 
     private func install() {
         guard monitor == nil else { return }
-        window?.acceptsMouseMovedEvents = true
-        monitor = NSEvent.addLocalMonitorForEvents(matching: [.scrollWheel, .magnify, .mouseMoved]) { [weak self] event in
+        // Only listen for active scroll/magnify/middle-drag/spacebar — zero idle `.mouseMoved` wakeups.
+        monitor = NSEvent.addLocalMonitorForEvents(
+            matching: [.scrollWheel, .magnify, .otherMouseDown, .otherMouseDragged, .otherMouseUp, .keyDown, .keyUp]
+        ) { [weak self] event in
             guard let self else { return event }
             return self.handle(event) ? nil : event
         }
@@ -50,9 +63,6 @@ final class TrackpadMonitorView: NSView {
         let p = convert(event.locationInWindow, from: nil)
         let inside = bounds.contains(p)
         switch event.type {
-        case .mouseMoved:
-            handlers.pointer?(inside ? p : nil)
-            return false
         case .scrollWheel:
             guard inside else { return false }
             if yieldsToScrollViews, isOverScrollView(event) { return false }
@@ -60,6 +70,28 @@ final class TrackpadMonitorView: NSView {
         case .magnify:
             guard inside else { return false }
             return handlers.magnify?(event, p) ?? false
+        case .otherMouseDown where event.buttonNumber == 2:
+            guard inside else { return false }
+            middlePanLast = p
+            return true
+        case .otherMouseDragged where event.buttonNumber == 2:
+            guard let prev = middlePanLast else { return false }
+            let delta = CGSize(width: p.x - prev.x, height: p.y - prev.y)
+            middlePanLast = p
+            handlers.middleDrag?(delta)
+            return true
+        case .otherMouseUp where event.buttonNumber == 2:
+            let was = middlePanLast != nil
+            middlePanLast = nil
+            return was
+        case .keyDown where event.keyCode == 49 && !event.isARepeat: // Spacebar down
+            if !(window.firstResponder is NSTextView) {
+                handlers.spaceChanged?(true)
+            }
+            return false
+        case .keyUp where event.keyCode == 49:
+            handlers.spaceChanged?(false)
+            return false
         default:
             return false
         }
@@ -78,12 +110,13 @@ final class TrackpadMonitorView: NSView {
     }
 }
 
-/// Canvas Mode: two-finger scroll pans, pinch zooms anchored at the pointer.
+/// Canvas Mode: two-finger scroll pans and pinch zooms anchored at the pointer,
+/// coalesced at ProMotion 120Hz via `DisplayLinkCoalescer`.
 struct CanvasGestureHost: NSViewRepresentable {
     var isEnabled: Bool
     var onPan: (CGSize) -> Void
     var onZoom: (_ magnification: CGFloat, _ anchor: CGPoint, _ phase: NSEvent.Phase) -> Void
-    var onPointer: (CGPoint?) -> Void
+    var onSpaceChanged: (Bool) -> Void = { _ in }
 
     func makeNSView(context: Context) -> TrackpadMonitorView {
         let v = TrackpadMonitorView()
@@ -97,23 +130,30 @@ struct CanvasGestureHost: NSViewRepresentable {
         v.isEnabled = isEnabled
         v.yieldsToScrollViews = true
         let onPan = onPan, onZoom = onZoom
+        v.coalescer.onFlush = { pan, mag, anchor, phase in
+            if pan != .zero { onPan(pan) }
+            if let mag { onZoom(mag, anchor, phase) }
+        }
         v.handlers = .init(
             scroll: { event, point in
                 if event.modifierFlags.contains(.command) || event.modifierFlags.contains(.option) {
                     // Mouse-wheel zoom for non-trackpad users.
                     let dy = event.hasPreciseScrollingDeltas ? event.scrollingDeltaY : event.scrollingDeltaY * 8
-                    onZoom(dy / 300, point, .changed)
+                    v.coalescer.enqueueZoom(magnification: dy / 300, anchor: point, phase: .changed)
                     return true
                 }
                 let mult: CGFloat = event.hasPreciseScrollingDeltas ? 1 : 12
-                onPan(CGSize(width: event.scrollingDeltaX * mult, height: event.scrollingDeltaY * mult))
+                v.coalescer.enqueuePan(CGSize(width: event.scrollingDeltaX * mult, height: event.scrollingDeltaY * mult))
                 return true
             },
             magnify: { event, point in
-                onZoom(event.magnification, point, event.phase)
+                v.coalescer.enqueueZoom(magnification: event.magnification, anchor: point, phase: event.phase)
                 return true
             },
-            pointer: onPointer
+            spaceChanged: onSpaceChanged,
+            middleDrag: { delta in
+                v.coalescer.enqueuePan(delta)
+            }
         )
     }
 }
@@ -134,4 +174,39 @@ struct WindowDragArea: NSViewRepresentable {
 
     func makeNSView(context: Context) -> DragView { DragView() }
     func updateNSView(_ nsView: DragView, context: Context) {}
+}
+
+// MARK: - Hard hit-test clip (bug 2f)
+
+/// `NSHostingView` whose hit-testing stops at its own bounds. SwiftUI's `.clipped()` only clips drawing,
+/// so canvas cards panned under the top bar or sidebars could otherwise steal their clicks.
+final class HitClippedHostingView<Content: View>: NSHostingView<Content> {
+    override func hitTest(_ point: NSPoint) -> NSView? {
+        let local = convert(point, from: superview)
+        guard bounds.contains(local) else { return nil }
+        return super.hitTest(point)
+    }
+
+    /// Pure geometry check used by the self-test (same rule as `hitTest`).
+    static func accepts(_ localPoint: NSPoint, in bounds: NSRect) -> Bool { bounds.contains(localPoint) }
+}
+
+struct HitClippedView<Content: View>: NSViewRepresentable {
+    let content: Content
+
+    init(@ViewBuilder content: () -> Content) {
+        self.content = content()
+    }
+
+    func makeNSView(context: Context) -> HitClippedHostingView<Content> {
+        let v = HitClippedHostingView(rootView: content)
+        v.sizingOptions = []
+        v.translatesAutoresizingMaskIntoConstraints = true
+        v.layer?.masksToBounds = true
+        return v
+    }
+
+    func updateNSView(_ nsView: HitClippedHostingView<Content>, context: Context) {
+        nsView.rootView = content
+    }
 }

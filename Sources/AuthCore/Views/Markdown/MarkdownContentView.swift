@@ -2,15 +2,20 @@ import AppKit
 import SwiftUI
 
 /// Eye-friendly native renderer for `MarkdownParser` output.
-struct MarkdownContentView: View {
+struct MarkdownContentView: View, Equatable {
     let markdown: String
     var bodySize: CGFloat = Theme.bodySize
     var selectable: Bool = true
     /// Attached workspace folder (resolves file-path chips).
     var workspace: String? = nil
 
+    static func == (lhs: MarkdownContentView, rhs: MarkdownContentView) -> Bool {
+        lhs.markdown == rhs.markdown && lhs.bodySize == rhs.bodySize
+            && lhs.selectable == rhs.selectable && lhs.workspace == rhs.workspace
+    }
+
     var body: some View {
-        let blocks = MarkdownParser.parse(markdown)
+        let blocks = MarkdownRenderCache.shared.parsedBlocks(for: markdown)
         VStack(alignment: .leading, spacing: 14) {
             ForEach(Array(blocks.enumerated()), id: \.offset) { _, block in
                 MDBlockView(block: block, bodySize: bodySize, depth: 0, selectable: selectable, workspace: workspace)
@@ -35,21 +40,27 @@ private extension View {
 }
 
 struct MDBlockView: View {
+    @Environment(\.colorScheme) private var colorScheme
     let block: MDBlock
     let bodySize: CGFloat
     let depth: Int
     var selectable: Bool = true
     var workspace: String? = nil
 
+    private var isDark: Bool { colorScheme == .dark }
+
     private func inline(_ text: String, size: CGFloat) -> Text {
-        RichInlineText.text(InlineMarkdown.render(text, size: size, workspace: workspace))
+        let ver = workspace.map { WorkspaceFileIndex.shared.version(for: $0) } ?? 0
+        let attr = MarkdownRenderCache.shared.inlineAttributed(text, size: size, workspace: workspace,
+                                                              indexVersion: ver, isDark: isDark)
+        return RichInlineText.text(attr, isDark: isDark, fontSize: size)
     }
 
     var body: some View {
         switch block {
         case .heading(let level, let text):
             inline(text, size: headingSize(level))
-                .font(.system(size: headingSize(level), weight: level <= 2 ? .bold : .semibold))
+                .font(Theme.font(headingSize(level), weight: level <= 2 ? .bold : .semibold))
                 .foregroundStyle(Theme.textPrimary)
                 .padding(.top, level <= 2 ? 6 : 2)
                 .conditionalTextSelection(selectable)
@@ -57,11 +68,14 @@ struct MDBlockView: View {
 
         case .paragraph(let text):
             inline(text, size: bodySize)
-                .font(.system(size: bodySize))
+                .font(Theme.font(bodySize))
                 .lineSpacing(bodySize * 1.55 - bodySize * 1.2)
                 .foregroundStyle(Theme.textPrimary)
                 .conditionalTextSelection(selectable)
                 .fixedSize(horizontal: false, vertical: true)
+
+        case .mathBlock(let tex):
+            MathBlockView(tex: tex, bodySize: bodySize)
 
         case .code(let language, let code, let closed):
             CodeBlockView(language: language, code: code, isLive: !closed, selectable: selectable)
@@ -202,8 +216,9 @@ struct CodeBlockView: View {
     }
 
     @ViewBuilder private var codeBody: some View {
-        let text = Text(code.isEmpty ? AttributedString(" ") : SyntaxHighlighter.highlight(code, language: language))
-            .font(.system(size: 12.5, design: .monospaced))
+        let highlighted = MarkdownRenderCache.shared.highlightedCode(code, language: language)
+        let text = Text(code.isEmpty ? AttributedString(" ") : highlighted)
+            .font(Theme.monoFont(12.5))
             .foregroundStyle(Theme.codePlain)
             .lineSpacing(4)
             .conditionalTextSelection(selectable)
@@ -254,6 +269,7 @@ struct CalloutView: View {
 }
 
 struct TableBlockView: View {
+    @Environment(\.colorScheme) private var colorScheme
     let header: [String]
     let alignments: [MDAlign]
     let rows: [[String]]
@@ -281,7 +297,9 @@ struct TableBlockView: View {
 
     private func cell(_ text: String, _ column: Int, bold: Bool) -> some View {
         let align = column < alignments.count ? alignments[column] : .left
-        return RichInlineText.text(InlineMarkdown.render(text, size: bodySize - 1, workspace: workspace))
+        let isDark = colorScheme == .dark
+        return RichInlineText.text(InlineMarkdown.render(text, size: bodySize - 1, workspace: workspace),
+                                   isDark: isDark, fontSize: bodySize - 1)
             .font(.system(size: bodySize - 1, weight: bold ? .semibold : .regular))
             .foregroundStyle(Theme.textPrimary)
             .multilineTextAlignment(align == .right ? .trailing : (align == .center ? .center : .leading))

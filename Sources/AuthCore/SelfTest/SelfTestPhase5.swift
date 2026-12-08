@@ -199,6 +199,7 @@ extension SelfTestRunner {
         let themeFile = srcDir.appendingPathComponent("Theme.swift")
         try? "let x = 1".write(to: themeFile, atomically: true, encoding: .utf8)
         let wsPath = ws.path
+        _ = WorkspaceFileIndex.shared.indexSync(for: wsPath)
         t.check(FileChipResolver.resolve("Sources/App/Theme.swift", workspace: wsPath)?.lastPathComponent == "Theme.swift", "relative path resolves inside the workspace")
         t.check(FileChipResolver.resolve("Theme.swift", workspace: wsPath) != nil, "bare file name found by the workspace index")
         t.check(FileChipResolver.resolve("Theme.swift:42", workspace: wsPath) != nil, "`file:line` resolves")

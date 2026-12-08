@@ -1,6 +1,6 @@
 import SwiftUI
 
-/// Bespoke vector brand icons for Antigravity and Claude.
+/// Bespoke vector brand icons for Antigravity, Gemini, Claude, and Auth's ribbon-A logo.
 struct AgentIconView: View {
     let provider: AgentProvider
     var size: CGFloat = 14
@@ -10,6 +10,162 @@ struct AgentIconView: View {
         case .antigravity: AntigravityIcon(size: size)
         case .claude: ClaudeIcon(size: size)
         }
+    }
+}
+
+/// Model-aware icon for unified model pickers (Gemini 4-point sparkle, Claude sunburst, or Orchestrator indent).
+struct ModelIconView: View {
+    let provider: AgentProvider
+    var modelValue: String?
+    var modelName: String?
+    var size: CGFloat = 15
+
+    var body: some View {
+        let key = ((modelValue ?? "") + " " + (modelName ?? "")).lowercased()
+        if key.contains("orchestrator") {
+            Color.clear.frame(width: size, height: size)
+        } else if key.contains("claude") || key.contains("opus") || key.contains("sonnet") || key.contains("haiku") || key.contains("fable") {
+            ClaudeIcon(size: size)
+        } else if key.contains("gemini") || key.contains("flash") || key.contains("hydrogen") || key.contains("carbon") || key.contains("neon") || key.contains("argon") {
+            GeminiSparkleIcon(size: size)
+        } else {
+            AgentIconView(provider: provider, size: size)
+        }
+    }
+}
+
+/// Subtle folded-ribbon "A" logo mark derived from Auth's app icon.
+struct AuthLogoMark: View {
+    enum Style {
+        case subtleMonochrome
+        case subtleCrimson
+    }
+
+    var size: CGFloat = 48
+    var style: Style = .subtleMonochrome
+
+    var body: some View {
+        ZStack {
+            AuthRibbonLegsShape()
+                .stroke(
+                    legsFill,
+                    style: StrokeStyle(lineWidth: size * 0.145, lineCap: .round, lineJoin: .round)
+                )
+            AuthRibbonLoopShape()
+                .stroke(
+                    loopFill,
+                    style: StrokeStyle(lineWidth: size * 0.135, lineCap: .round, lineJoin: .round)
+                )
+        }
+        .frame(width: size, height: size)
+    }
+
+    private var legsFill: LinearGradient {
+        switch style {
+        case .subtleMonochrome:
+            return LinearGradient(
+                colors: [Color.primary.opacity(0.24), Color.primary.opacity(0.11)],
+                startPoint: .top,
+                endPoint: .bottom
+            )
+        case .subtleCrimson:
+            return LinearGradient(
+                colors: [Theme.accent, Theme.accent.opacity(0.76)],
+                startPoint: .topLeading,
+                endPoint: .bottomTrailing
+            )
+        }
+    }
+
+    private var loopFill: LinearGradient {
+        switch style {
+        case .subtleMonochrome:
+            return LinearGradient(
+                colors: [Color.primary.opacity(0.18), Color.primary.opacity(0.08)],
+                startPoint: .leading,
+                endPoint: .trailing
+            )
+        case .subtleCrimson:
+            return LinearGradient(
+                colors: [Theme.accent.opacity(0.82), Theme.accent],
+                startPoint: .leading,
+                endPoint: .trailing
+            )
+        }
+    }
+}
+
+struct AuthRibbonLegsShape: Shape {
+    func path(in rect: CGRect) -> Path {
+        let w = rect.width
+        let h = rect.height
+        var p = Path()
+        p.move(to: CGPoint(x: w * 0.22, y: h * 0.80))
+        p.addLine(to: CGPoint(x: w * 0.45, y: h * 0.18))
+        p.addQuadCurve(to: CGPoint(x: w * 0.55, y: h * 0.18), control: CGPoint(x: w * 0.50, y: h * 0.13))
+        p.addLine(to: CGPoint(x: w * 0.78, y: h * 0.80))
+        return p
+    }
+}
+
+struct AuthRibbonLoopShape: Shape {
+    func path(in rect: CGRect) -> Path {
+        let w = rect.width
+        let h = rect.height
+        var p = Path()
+        p.move(to: CGPoint(x: w * 0.20, y: h * 0.78))
+        p.addCurve(to: CGPoint(x: w * 0.84, y: h * 0.56),
+                   control1: CGPoint(x: w * 0.36, y: h * 0.82),
+                   control2: CGPoint(x: w * 0.74, y: h * 0.70))
+        p.addCurve(to: CGPoint(x: w * 0.50, y: h * 0.43),
+                   control1: CGPoint(x: w * 0.90, y: h * 0.45),
+                   control2: CGPoint(x: w * 0.68, y: h * 0.40))
+        p.addCurve(to: CGPoint(x: w * 0.16, y: h * 0.56),
+                   control1: CGPoint(x: w * 0.32, y: h * 0.47),
+                   control2: CGPoint(x: w * 0.10, y: h * 0.45))
+        p.addCurve(to: CGPoint(x: w * 0.80, y: h * 0.78),
+                   control1: CGPoint(x: w * 0.24, y: h * 0.70),
+                   control2: CGPoint(x: w * 0.64, y: h * 0.82))
+        return p
+    }
+}
+
+/// 4-point Gemini sparkle icon (matching Antigravity's model dropdown).
+struct GeminiSparkleIcon: View {
+    var size: CGFloat = 15
+
+    var body: some View {
+        FourPointSparkShape()
+            .fill(
+                AngularGradient(
+                    colors: [
+                        Color(nsColor: NSColor(hex: 0x4285F4)),
+                        Color(nsColor: NSColor(hex: 0x34A853)),
+                        Color(nsColor: NSColor(hex: 0xFBBC05)),
+                        Color(nsColor: NSColor(hex: 0xEA4335)),
+                        Color(nsColor: NSColor(hex: 0x4285F4)),
+                    ],
+                    center: .center
+                )
+            )
+            .frame(width: size, height: size)
+    }
+}
+
+struct FourPointSparkShape: Shape {
+    func path(in rect: CGRect) -> Path {
+        let cx = rect.midX
+        let cy = rect.midY
+        let r = min(rect.width, rect.height) * 0.48
+        let c = r * 0.22
+        var p = Path()
+        p.move(to: CGPoint(x: cx, y: cy - r))
+        p.addQuadCurve(to: CGPoint(x: cx + r, y: cy), control: CGPoint(x: cx + c, y: cy - c))
+        p.addQuadCurve(to: CGPoint(x: cx, y: cy + r), control: CGPoint(x: cx + c, y: cy + c))
+        p.addQuadCurve(to: CGPoint(x: cx - r, y: cy), control: CGPoint(x: cx - c, y: cy + c))
+        p.addQuadCurve(to: CGPoint(x: cx, y: cy - r), control: CGPoint(x: cx - c, y: cy - c))
+        p.closeSubpath()
+        return p
     }
 }
 

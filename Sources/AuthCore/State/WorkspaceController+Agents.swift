@@ -73,16 +73,4 @@ extension WorkspaceController {
         agents.terminate(p)
         agents.ensureCatalog(p)
     }
-
-    /// Blocks (in the active canvas) waiting on a permission the user isn't currently looking at.
-    var offscreenPermissionBlocks: [UUID] {
-        let ids = pendingPermissions.compactMap { $0.canvasId == activeCanvasId ? $0.blockId : nil }
-        var seen = Set<UUID>()
-        return ids.filter { $0 != pageBlockId && seen.insert($0).inserted }
-    }
-
-    /// Permission requests waiting in other canvases.
-    var otherCanvasPermissionCount: Int {
-        pendingPermissions.filter { $0.canvasId != activeCanvasId }.count
-    }
 }

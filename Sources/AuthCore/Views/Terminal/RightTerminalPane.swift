@@ -240,7 +240,7 @@ final class TerminalRenderer {
 
 @MainActor
 final class TerminalSessionModel: ObservableObject {
-    weak var controller: WorkspaceController?
+    weak var session: WindowSession?
 
     @Published private(set) var isRunning = false
     @Published private(set) var exitStatus: Int32?
@@ -258,8 +258,8 @@ final class TerminalSessionModel: ObservableObject {
     /// Set by the text view: called after the storage changes so it can keep the scroll pinned.
     var didRender: (() -> Void)?
 
-    init(controller: WorkspaceController?) {
-        self.controller = controller
+    init(session: WindowSession?) {
+        self.session = session
         wire(engine)
     }
 
@@ -280,7 +280,7 @@ final class TerminalSessionModel: ObservableObject {
 
     /// Default directory for new shells: the active canvas's attached folder, else home.
     var preferredDirectory: String {
-        if let w = controller?.activeCanvas?.workspacePath, FileManager.default.fileExists(atPath: w) { return w }
+        if let w = session?.activeCanvas?.workspacePath, FileManager.default.fileExists(atPath: w) { return w }
         return NSHomeDirectory()
     }
 
@@ -341,8 +341,8 @@ final class TerminalSessionModel: ObservableObject {
 
     /// Clear the current input line and `cd` into the active canvas's folder.
     func cdToWorkspace() {
-        guard let path = controller?.activeCanvas?.workspacePath else {
-            controller?.showToast("This canvas has no attached folder", icon: "folder.badge.questionmark", isError: true)
+        guard let path = session?.activeCanvas?.workspacePath else {
+            session?.controller.showToast("This canvas has no attached folder", icon: "folder.badge.questionmark", isError: true)
             return
         }
         if !isRunning { start(in: path); return }
@@ -356,7 +356,7 @@ final class TerminalSessionModel: ObservableObject {
         NSWorkspace.shared.open([url], withApplicationAt: terminalApp, configuration: NSWorkspace.OpenConfiguration()) { _, error in
             if let error {
                 Task { @MainActor [weak self] in
-                    self?.controller?.showToast("Couldn't open Terminal: \(error.localizedDescription)", icon: "exclamationmark.triangle.fill", isError: true)
+                    self?.session?.controller.showToast("Couldn't open Terminal: \(error.localizedDescription)", icon: "exclamationmark.triangle.fill", isError: true)
                 }
             }
         }
@@ -697,20 +697,14 @@ struct TerminalViewRepresentable: NSViewRepresentable {
 
 // MARK: - Pane
 
+/// Terminal tool content inside the right auxiliary pane (width/header owned by `RightAuxiliaryPane`).
 struct RightTerminalPane: View {
-    @EnvironmentObject var controller: WorkspaceController
+    @EnvironmentObject var session: WindowSession
     @ObservedObject var model: TerminalSessionModel
-    @State private var dragStartWidth: Double?
-    @State private var liveWidth: Double?
-    @State private var hoveringHandle = false
-
-    var width: Double {
-        liveWidth ?? controller.preferences.terminalWidth
-    }
 
     var body: some View {
         VStack(spacing: 0) {
-            header
+            toolbar
             Rectangle().fill(Theme.divider).frame(height: 1)
             ZStack(alignment: .bottom) {
                 TerminalViewRepresentable(model: model)
@@ -727,17 +721,15 @@ struct RightTerminalPane: View {
                 }
             }
         }
-        .frame(width: CGFloat(width))
         .background(Color(nsColor: TerminalPalette.background))
-        .overlay(alignment: .leading) { resizeHandle }
-        .onAppear { model.startIfNeeded() }
+        .onAppear {
+            session.markTerminalCreated()
+            model.startIfNeeded()
+        }
     }
 
-    private var header: some View {
+    private var toolbar: some View {
         HStack(spacing: 8) {
-            Image(systemName: "terminal")
-                .font(.system(size: 12, weight: .semibold))
-                .foregroundStyle(Theme.textSecondary)
             HStack(spacing: 5) {
                 Circle().fill(model.isRunning ? Theme.success : Theme.textTertiary).frame(width: 6, height: 6)
                 Image(systemName: "folder").font(.system(size: 10.5))
@@ -752,55 +744,18 @@ struct RightTerminalPane: View {
             .help(model.currentDirectory)
             Spacer(minLength: 4)
             headerButton("arrow.down.right.and.arrow.up.left.circle", help: "cd to Canvas Folder") { model.cdToWorkspace() }
-                .disabled(controller.activeCanvas?.workspacePath == nil)
+                .disabled(session.activeCanvas?.workspacePath == nil)
             headerButton("eraser", help: "Clear") { model.clear() }
             headerButton("arrow.clockwise", help: "Restart Shell") { model.restart() }
             headerButton("arrow.up.forward.app", help: "Open in Terminal.app") { model.openInTerminalApp() }
-            headerButton("xmark", help: "Hide Terminal (⌃`)") { controller.toggleTerminal() }
         }
         .padding(.horizontal, 10)
-        .frame(height: Theme.toolbarHeight)
+        .frame(height: 32)
         .background(Color(nsColor: TerminalPalette.headerBackground))
     }
 
     private func headerButton(_ icon: String, help: String, action: @escaping () -> Void) -> some View {
         TerminalHeaderButton(icon: icon, action: action).help(help)
-    }
-
-    private var resizeHandle: some View {
-        Rectangle()
-            .fill(hoveringHandle || dragStartWidth != nil ? Theme.accent.opacity(0.55) : Color.clear)
-            .frame(width: hoveringHandle || dragStartWidth != nil ? 2 : 6)
-            .frame(width: 8)
-            .contentShape(Rectangle())
-            .offset(x: -4)
-            .onContinuousHover { phase in
-                switch phase {
-                case .active:
-                    if !hoveringHandle { hoveringHandle = true; NSCursor.resizeLeftRight.push() }
-                case .ended:
-                    if hoveringHandle { hoveringHandle = false; NSCursor.pop() }
-                }
-            }
-            .highPriorityGesture(
-                DragGesture(minimumDistance: 1, coordinateSpace: .global)
-                    .onChanged { value in
-                        let start = dragStartWidth ?? controller.preferences.terminalWidth
-                        if dragStartWidth == nil { dragStartWidth = start }
-                        liveWidth = Self.clampWidth(start - Double(value.translation.width))
-                    }
-                    .onEnded { _ in
-                        if let w = liveWidth { controller.setTerminalWidth(w) }
-                        dragStartWidth = nil
-                        liveWidth = nil
-                    }
-            )
-            .onTapGesture(count: 2) { controller.setTerminalWidth(420) }
-    }
-
-    static func clampWidth(_ w: Double) -> Double {
-        guard w.isFinite else { return 420 }
-        return min(max(w, Preferences.terminalMinWidth), Preferences.terminalMaxWidth)
     }
 }
 

@@ -4,21 +4,28 @@ import SwiftUI
 /// Isolated single-block Page: meta, prompt, thinking drawer, markdown answer, tools, permissions, composer.
 struct BlockPageView: View {
     @EnvironmentObject var controller: WorkspaceController
+    @EnvironmentObject var session: WindowSession
     @EnvironmentObject var agents: AgentManager
     let blockId: UUID
 
     var body: some View {
-        if let doc = controller.activeCanvas, let block = doc.block(blockId) {
+        if let doc = session.activeCanvas, let block = doc.block(blockId) {
             let children = doc.children(of: block.id)
             VStack(spacing: 0) {
                 ScrollView(.vertical) {
                     VStack(alignment: .leading, spacing: 22) {
                         PageMetaHeader(block: block)
                         PromptBlockView(text: block.promptText)
-                        if !block.thinkingText.isEmpty || (block.status == .streaming && block.responseMarkdown.isEmpty) {
-                            ThinkingDrawer(text: block.thinkingText, isLive: block.status == .streaming && block.responseMarkdown.isEmpty)
+                        if block.status.isActive, let buf = controller.streamingStore.buffer(for: block.id) {
+                            LiveStreamingPageBody(buffer: buf, block: block, workspace: doc.workspacePath) {
+                                session.restartAndRetryBlock(block.id)
+                            }
+                        } else {
+                            if !block.thinkingText.isEmpty {
+                                ThinkingDrawer(text: block.thinkingText, isLive: false)
+                            }
+                            response(block)
                         }
-                        response(block)
                         if !block.toolCalls.isEmpty {
                             VStack(alignment: .leading, spacing: 8) {
                                 ForEach(block.toolCalls) { tool in
@@ -47,7 +54,7 @@ struct BlockPageView: View {
 
     @ViewBuilder private func response(_ block: BlockNode) -> some View {
         if !block.responseMarkdown.isEmpty {
-            MarkdownContentView(markdown: block.responseMarkdown, workspace: controller.activeCanvas?.workspacePath)
+            MarkdownContentView(markdown: block.responseMarkdown, workspace: session.activeCanvas?.workspacePath)
         } else if block.status.isActive {
             HStack(spacing: 8) {
                 ProgressView().controlSize(.small)
@@ -73,7 +80,7 @@ struct BlockPageView: View {
             Text(children.count == 1 ? "Continues in" : "\(children.count) branches from here")
                 .font(.system(size: 11.5, weight: .semibold)).foregroundStyle(Theme.textTertiary)
             ForEach(children) { child in
-                Button { controller.navigatePage(to: child.id, forward: true) } label: {
+                Button { session.navigatePage(to: child.id, forward: true) } label: {
                     HStack(spacing: 8) {
                         Image(systemName: "arrow.turn.down.right").font(.system(size: 11))
                         AgentIconView(provider: child.agent, size: 12)
@@ -105,11 +112,11 @@ struct BlockPageView: View {
                                actionIcon: hasChildren ? "arrow.triangle.branch" : "arrow.up",
                                initialAgent: block.agent,
                                autofocus: false,
-                               respondsToFocusShortcut: controller.isPageMode,
+                               respondsToFocusShortcut: session.isPageMode,
                                onSubmit: { text, agent, model, effort in
-                                   controller.submitFollowUp(from: block.id, text: text, agent: agent, model: model, effort: effort)
+                                   session.submitFollowUp(from: block.id, text: text, agent: agent, model: model, effort: effort)
                                },
-                               onStop: { controller.stopBlock(block.id) })
+                               onStop: { session.stopBlock(block.id) })
         }
         .frame(maxWidth: Theme.readingWidth)
         .padding(.horizontal, 40)
@@ -126,14 +133,17 @@ struct BlockPageView: View {
 
 struct PageMetaHeader: View {
     @EnvironmentObject var controller: WorkspaceController
+    @EnvironmentObject var session: WindowSession
     let block: BlockNode
     @State private var showColors = false
+    @State private var showPlanPopover = false
 
     var body: some View {
+        let planSteps = block.status.isActive ? [] : PlanExtractor.extractSteps(from: block.responseMarkdown)
         HStack(spacing: 8) {
             HStack(spacing: 5) {
                 AgentIconView(provider: block.agent, size: 13)
-                Text(block.agent.displayName).font(.system(size: 12, weight: .semibold))
+                Text(block.agent.displayName).font(Theme.font(12, weight: .semibold))
             }
             .foregroundStyle(Theme.agentColor(block.agent))
             .padding(.horizontal, 8).padding(.vertical, 3)
@@ -145,7 +155,76 @@ struct PageMetaHeader: View {
                     .help("Context window used")
             }
             Spacer()
+            if block.revisionCount > 1 {
+                RevisionSwitcherPill(current: block.currentRevisionIndex + 1,
+                                     total: block.revisionCount,
+                                     disabled: block.status.isActive) { delta in
+                    session.stepBlockRevision(block.id, delta: delta)
+                }
+            }
             StatusIndicator(status: block.status)
+            if let gid = block.variantGroupId {
+                Button { session.openVariantCompare(gid) } label: {
+                    HStack(spacing: 4) {
+                        Image(systemName: "square.split.2x1").font(.system(size: 10.5))
+                        Text("Compare").font(.system(size: 11.5, weight: .medium))
+                    }
+                    .foregroundStyle(Theme.accent)
+                    .padding(.horizontal, 8).padding(.vertical, 3)
+                    .background(Capsule().fill(Theme.accent.opacity(0.12)))
+                }
+                .buttonStyle(.plain)
+            }
+            if planSteps.count >= 2 {
+                Button { showPlanPopover.toggle() } label: {
+                    HStack(spacing: 4) {
+                        Image(systemName: "checklist").font(.system(size: 10.5))
+                        Text("Run Plan (\(planSteps.count))").font(.system(size: 11.5, weight: .medium))
+                    }
+                    .foregroundStyle(Theme.textSecondary)
+                    .padding(.horizontal, 8).padding(.vertical, 3)
+                    .background(Capsule().fill(Theme.subtleFill))
+                }
+                .buttonStyle(.plain)
+                .popover(isPresented: $showPlanPopover, arrowEdge: .bottom) {
+                    AuthPopoverContainer {
+                        PlanExecutionPopover(blockId: block.id, steps: planSteps) { showPlanPopover = false }
+                            .environmentObject(controller)
+                            .environmentObject(session)
+                    }
+                }
+            }
+            Button { session.citeBlock(block.id) } label: {
+                Image(systemName: "quote.opening")
+                    .font(.system(size: 11, weight: .medium))
+                    .frame(width: 22, height: 22)
+                    .background(Circle().fill(Theme.subtleFill))
+            }
+            .buttonStyle(.plain)
+            .foregroundStyle(Theme.textTertiary)
+            .help("Cite this card in composer")
+            if !block.status.isActive {
+                let targetAgent = block.agent.opposite
+                Button {
+                    if NSEvent.modifierFlags.contains(.option) {
+                        session.quickAgentHandoff(from: block.id)
+                    } else {
+                        session.prepareAgentHandoff(from: block.id)
+                    }
+                } label: {
+                    HStack(spacing: 5) {
+                        AgentIconView(provider: targetAgent, size: 11)
+                        Text("Continue with \(targetAgent.displayName)")
+                            .font(.system(size: 11.5, weight: .medium))
+                    }
+                    .foregroundStyle(Theme.textSecondary)
+                    .padding(.horizontal, 8).padding(.vertical, 3)
+                    .background(Capsule().fill(Theme.subtleFill))
+                    .contentShape(Capsule())
+                }
+                .buttonStyle(.plain)
+                .help("Hand off to \(targetAgent.displayName) with diffs & tool context (⌥-click: run immediately)")
+            }
             Button { showColors = true } label: {
                 Group {
                     if let tint = Theme.cardTint(block.cardColor) {
@@ -165,6 +244,7 @@ struct PageMetaHeader: View {
                 AuthPopoverContainer {
                     CardColorPopover(blockId: block.id, current: block.cardColor) { showColors = false }
                         .environmentObject(controller)
+                        .environmentObject(session)
                 }
             }
             Text(block.createdAt.formatted(date: .abbreviated, time: .shortened))
@@ -257,16 +337,36 @@ struct ThinkingDrawer: View {
 
 struct ErrorCard: View {
     @EnvironmentObject var controller: WorkspaceController
+    @EnvironmentObject var session: WindowSession
     @EnvironmentObject var agents: AgentManager
     let block: BlockNode
 
     var body: some View {
-        let needsAuth = { if case .authNeeded = agents.state(block.agent) { return true }; return false }()
+        let isAuthFailure = block.failureKind == .authentication
+            || { if case .authNeeded = agents.state(block.agent) { return true }; return false }()
+        let kind = block.failureKind ?? (isAuthFailure ? .authentication : .unknown)
+        let tint = isAuthFailure ? Theme.warning : Theme.danger
+
         VStack(alignment: .leading, spacing: 10) {
-            Label(needsAuth ? "\(block.agent.displayName) needs you to sign in" : "Something went wrong",
-                  systemImage: needsAuth ? "person.crop.circle.badge.exclamationmark" : "exclamationmark.triangle.fill")
+            HStack(spacing: 8) {
+                Label(
+                    isAuthFailure ? "\(block.agent.displayName) needs you to sign in" : kind.title,
+                    systemImage: isAuthFailure ? "person.crop.circle.badge.exclamationmark" : "exclamationmark.triangle.fill"
+                )
                 .font(.system(size: 13, weight: .semibold))
-                .foregroundStyle(needsAuth ? Theme.warning : Theme.danger)
+                .foregroundStyle(tint)
+
+                Spacer()
+
+                if let resetAt = block.failureResetAt, resetAt > Date() {
+                    Text("Resets in \(QuotaService.formatCountdown(to: resetAt))")
+                        .font(.system(size: 11, weight: .medium, design: .monospaced))
+                        .foregroundStyle(Theme.textSecondary)
+                        .padding(.horizontal, 8).padding(.vertical, 3)
+                        .background(Capsule().fill(Theme.subtleFill))
+                }
+            }
+
             if let msg = block.errorMessage {
                 Text(msg)
                     .font(.system(size: 12.5, design: .monospaced))
@@ -274,18 +374,53 @@ struct ErrorCard: View {
                     .textSelection(.enabled)
                     .fixedSize(horizontal: false, vertical: true)
             }
+
             HStack(spacing: 8) {
-                if needsAuth {
+                if isAuthFailure {
                     Button("Sign in to \(block.agent.displayName)") { controller.signIn(block.agent) }
                         .buttonStyle(.borderedProminent)
                 }
-                Button("Retry") { controller.retryBlock(block.id) }
+                if kind.supportsOppositeAgentHandoff {
+                    Button("Continue with \(block.agent.opposite.displayName)") {
+                        session.prepareAgentHandoff(from: block.id)
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .tint(Theme.accent)
+                }
+                Button("Retry") { session.retryBlock(block.id) }
                     .buttonStyle(.bordered)
             }
         }
         .padding(14)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill((needsAuth ? Theme.warning : Theme.danger).opacity(0.08)))
-        .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder((needsAuth ? Theme.warning : Theme.danger).opacity(0.35)))
+        .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(tint.opacity(0.08)))
+        .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(tint.opacity(0.35)))
+    }
+}
+
+struct LiveStreamingPageBody: View {
+    @ObservedObject var buffer: StreamingBlockBuffer
+    let block: BlockNode
+    let workspace: String?
+    let onRestart: () -> Void
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 18) {
+            if !buffer.thinkingText.isEmpty || (block.status == .streaming && buffer.responseMarkdown.isEmpty) {
+                ThinkingDrawer(text: buffer.thinkingText, isLive: block.status == .streaming && buffer.responseMarkdown.isEmpty)
+            }
+            if !buffer.responseMarkdown.isEmpty {
+                MarkdownContentView(markdown: buffer.responseMarkdown, workspace: workspace)
+            } else {
+                HStack(spacing: 8) {
+                    ProgressView().controlSize(.small)
+                    Text(block.status == .awaitingPermission ? "Waiting for your approval…" : "Waiting for \(block.agent.displayName)…")
+                        .font(.system(size: 13)).foregroundStyle(Theme.textTertiary)
+                }
+            }
+            if buffer.isStalled {
+                StallWarningBanner(seconds: buffer.stalledSeconds, onRestart: onRestart)
+            }
+        }
     }
 }

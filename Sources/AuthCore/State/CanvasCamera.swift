@@ -1,10 +1,12 @@
 import SwiftUI
 
-/// High-frequency canvas camera state, isolated from `WorkspaceController` so pans/pinches only
-/// re-render the canvas — never the sidebar or toolbar.
+/// High-frequency canvas camera state, isolated from `WorkspaceController` and from individual
+/// `BlockCardView`s so pans/pinches run at locked 120Hz ProMotion without re-evaluating cards.
 @MainActor
 final class CanvasCamera: ObservableObject {
     @Published var viewport = ViewportState()
+    /// True during active pinch-zoom; settles 120ms after the gesture ends.
+    @Published var isActivelyZooming = false
     /// Size of the canvas viewport in points (kept current by the canvas view).
     var viewSize: CGSize = CGSize(width: 1000, height: 700)
     /// False until the canvas has reported its real size once.
@@ -13,8 +15,31 @@ final class CanvasCamera: ObservableObject {
     var hoveredBlockId: UUID?
     /// Last pointer location inside the canvas (screen space).
     var lastPointer: CGPoint?
+    /// Card currently being dragged or resized (never culled; hides the floating toolbar).
+    @Published var interactingBlockId: UUID?
     /// Measured rendered card heights (world points) keyed by block ID for variable-height layout.
     @Published var cardHeights: [UUID: CGFloat] = [:]
+
+    private var zoomSettleWork: DispatchWorkItem?
+
+    func beginActiveZoom() {
+        if !isActivelyZooming { isActivelyZooming = true }
+        zoomSettleWork?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            MainActor.assumeIsolated { self?.isActivelyZooming = false }
+        }
+        zoomSettleWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.14, execute: work)
+    }
+
+    func endActiveZoomSoon() {
+        zoomSettleWork?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            MainActor.assumeIsolated { self?.isActivelyZooming = false }
+        }
+        zoomSettleWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.12, execute: work)
+    }
 
     func updateCardHeight(_ id: UUID, _ height: CGFloat) {
         guard height.isFinite else { return }

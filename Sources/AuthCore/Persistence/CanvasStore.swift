@@ -26,8 +26,12 @@ final class CanvasStore: @unchecked Sendable {
 
     var canvasesDir: URL { root.appendingPathComponent("canvases", isDirectory: true) }
     var scratchRoot: URL { root.appendingPathComponent("Scratch", isDirectory: true) }
+    /// Managed copies of uploaded Data panel files (`Data/<canvasId>/`).
+    var dataRoot: URL { root.appendingPathComponent("Data", isDirectory: true) }
+    func dataDirectory(for id: UUID) -> URL { dataRoot.appendingPathComponent(id.uuidString, isDirectory: true) }
     var indexURL: URL { root.appendingPathComponent("index.json") }
     var preferencesURL: URL { root.appendingPathComponent("preferences.json") }
+    var catalogCacheURL: URL { root.appendingPathComponent("catalog_cache.json") }
     func canvasURL(_ id: UUID) -> URL { canvasesDir.appendingPathComponent("\(id.uuidString).json") }
 
     // MARK: Coding
@@ -102,6 +106,8 @@ final class CanvasStore: @unchecked Sendable {
     func deleteCanvas(_ id: UUID) {
         ioLock.lock(); defer { ioLock.unlock() }
         try? fm.removeItem(at: canvasURL(id))
+        // Managed Data copies belong to Auth (never the user's linked originals).
+        try? fm.removeItem(at: dataDirectory(for: id))
         let scratch = scratchRoot.appendingPathComponent(id.uuidString, isDirectory: true)
         // Only remove the scratch dir if it is empty (never delete agent-created content silently).
         if let items = try? fm.contentsOfDirectory(atPath: scratch.path), items.isEmpty {
@@ -126,5 +132,22 @@ final class CanvasStore: @unchecked Sendable {
 
     func savePreferences(_ prefs: Preferences) throws {
         try atomicWrite(Self.makeEncoder().encode(prefs), to: preferencesURL)
+    }
+
+    // MARK: Catalog cache (instant picker without spawning ACP)
+
+    func loadCatalogCache() -> [AgentProvider: AgentCatalog] {
+        guard let data = try? Data(contentsOf: catalogCacheURL),
+              let raw = try? Self.makeDecoder().decode([String: AgentCatalog].self, from: data) else { return [:] }
+        var out: [AgentProvider: AgentCatalog] = [:]
+        for (k, v) in raw {
+            if let p = AgentProvider(rawValue: k) { out[p] = v }
+        }
+        return out
+    }
+
+    func saveCatalogCache(_ catalogs: [AgentProvider: AgentCatalog]) throws {
+        let keyed = Dictionary(uniqueKeysWithValues: catalogs.map { ($0.key.rawValue, $0.value) })
+        try atomicWrite(Self.makeEncoder().encode(keyed), to: catalogCacheURL)
     }
 }

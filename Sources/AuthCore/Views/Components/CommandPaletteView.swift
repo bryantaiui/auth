@@ -109,7 +109,7 @@ enum FuzzyMatcher {
 
 @MainActor
 final class CommandPaletteModel: ObservableObject {
-    weak var controller: WorkspaceController?
+    weak var session: WindowSession?
 
     @Published var query = "" { didSet { if query != oldValue { refilter() } } }
     @Published private(set) var results: [PaletteCommand] = []
@@ -119,8 +119,8 @@ final class CommandPaletteModel: ObservableObject {
 
     static let maxResults = 200
 
-    init(controller: WorkspaceController?) {
-        self.controller = controller
+    init(session: WindowSession?) {
+        self.session = session
     }
 
     func open(scope: CommandPaletteScope) {
@@ -156,7 +156,7 @@ final class CommandPaletteModel: ObservableObject {
     }
 
     func run(_ command: PaletteCommand) {
-        controller?.closePalette()
+        session?.closePalette()
         // Let the palette's field resign before the action moves focus / opens windows.
         DispatchQueue.main.async { MainActor.assumeIsolated { command.action() } }
     }
@@ -164,17 +164,48 @@ final class CommandPaletteModel: ObservableObject {
     // MARK: Commands
 
     func buildCommands(scope: CommandPaletteScope) -> [PaletteCommand] {
-        guard let c = controller else { return [] }
+        guard let c = session else { return [] }
         if scope == .blocks { return blockCommands(c) }
         return appCommands(c) + canvasCommands(c) + agentCommands(c) + canvasListCommands(c) + blockCommands(c)
     }
 
-    private func appCommands(_ c: WorkspaceController) -> [PaletteCommand] {
+    private func appCommands(_ c: WindowSession) -> [PaletteCommand] {
         var out: [PaletteCommand] = [
             PaletteCommand(id: "app.settings", title: "Open Settings", group: .app, icon: "gearshape", shortcut: "⌘,",
                            keywords: "preferences") { AppDelegate.shared?.showSettings(nil) },
             PaletteCommand(id: "app.newCanvas", title: "New Canvas", group: .app, icon: "plus.square.on.square", shortcut: "⌘N") {
-                c.createCanvas()
+                c.newCanvas()
+            },
+            PaletteCommand(id: "app.newWindow", title: "Open Canvas in New Window", group: .app, icon: "macwindow.badge.plus",
+                           shortcut: "⌘⇧N", keywords: "window multi") {
+                if let id = c.activeCanvasId { AppDelegate.shared?.openCanvasInNewWindow(id) }
+            },
+            PaletteCommand(id: "app.rightPane", title: c.rightPaneVisible ? "Hide Right Panel" : "Show Right Panel",
+                           group: .app, icon: "sidebar.right", shortcut: "⌘⌥B", keywords: "toggle hub auxiliary") { c.toggleRightPane() },
+            PaletteCommand(id: "app.dataPane", title: "Open Data Panel", group: .app, icon: "tablecells", shortcut: "⌘⇧D",
+                           keywords: "dataset files input attach") { c.openRightPane(.data) },
+            PaletteCommand(id: "app.diffPane", title: "Open Changes & Diff Panel", group: .app, icon: "doc.text.magnifyingglass", shortcut: "⌘⇧G",
+                           keywords: "git diff checkpoint revert review") { c.toggleDiffPane() },
+            PaletteCommand(id: "app.chatDock", title: c.chatDockMode == .rightSidebar ? "Dock Chat to Bottom Bar" : "Toggle Chat Sidebar",
+                           group: .app, icon: "bubble.right", shortcut: "⌘L", keywords: "chat sidebar dock composer") {
+                c.toggleChatDockMode()
+            },
+            PaletteCommand(id: "app.usage", title: "View Usage (Antigravity vs Claude)",
+                           group: .app, icon: "gauge.with.needle", keywords: "usage tokens requests stats") {
+                c.showUsageModal = true
+            },
+            PaletteCommand(id: "app.jumpAttention", title: "Jump to Next Canvas Needing Attention",
+                           group: .app, icon: "bell.badge", shortcut: "⌘⇧A", keywords: "attention unread permission blocked") {
+                c.controller.jumpToNextAttentionCanvas()
+            },
+            PaletteCommand(id: "app.perfHud", title: c.preferences.showPerformanceHUD ? "Hide Performance HUD" : "Show Performance HUD",
+                           group: .app, icon: "speedometer", shortcut: "⌘⇧I", keywords: "fps memory cpu promotion") {
+                c.controller.updatePreferences { $0.showPerformanceHUD.toggle() }
+            },
+            PaletteCommand(id: "app.sleepAgents", title: "Sleep Idle Agents Now",
+                           group: .app, icon: "moon.zzz", keywords: "memory cpu acp hibernate") {
+                let n = c.controller.sleepIdleAgentsNow()
+                c.controller.showToast(n > 0 ? "Put \(n) idle agent\(n == 1 ? "" : "s") to sleep" : "No idle agents running", icon: "moon.zzz")
             },
             PaletteCommand(id: "app.attach", title: "Attach Folder…", group: .app, icon: "folder.badge.plus", shortcut: "⌘O",
                            keywords: "workspace open directory") { c.chooseWorkspaceFolder() },
@@ -191,7 +222,7 @@ final class CommandPaletteModel: ObservableObject {
             out.append(PaletteCommand(id: "app.terminalCd", title: "Open Canvas Folder in Terminal Pane", group: .app,
                                       icon: "terminal.fill", keywords: "cd shell") { c.showTerminal(cdToWorkspace: true) })
             out.append(PaletteCommand(id: "app.reveal", title: "Reveal Canvas Folder in Finder", group: .app, icon: "folder") {
-                if let id = c.activeCanvasId { c.revealWorkspace(id) }
+                if let id = c.activeCanvasId { c.controller.revealWorkspace(id) }
             })
         }
         for mode in AppearanceMode.allCases {
@@ -199,16 +230,51 @@ final class CommandPaletteModel: ObservableObject {
                                       subtitle: c.preferences.appearance == mode ? "Current" : nil, group: .app,
                                       icon: mode == .dark ? "moon" : (mode == .light ? "sun.max" : "circle.lefthalf.filled"),
                                       keywords: "theme dark light mode") {
-                c.updatePreferences { $0.appearance = mode }
+                c.controller.updatePreferences { $0.appearance = mode }
                 AppDelegate.shared?.refreshWindowAppearance()
+            })
+        }
+        for cmd in c.controller.preferences.quickCommands {
+            out.append(PaletteCommand(
+                id: "cmd.quick.\(cmd.id.uuidString)",
+                title: "/\(cmd.trigger) — \(cmd.title)",
+                group: .app,
+                icon: "command",
+                keywords: "quick command slash template \(cmd.trigger)"
+            ) {
+                let existing = c.composerDraftText
+                c.composerDraftText = cmd.expand(input: existing, selection: nil)
+                c.focusComposer()
             })
         }
         return out
     }
 
-    private func canvasCommands(_ c: WorkspaceController) -> [PaletteCommand] {
-        guard c.activeCanvas != nil else { return [] }
-        var out: [PaletteCommand] = []
+    private func canvasCommands(_ c: WindowSession) -> [PaletteCommand] {
+        guard let doc = c.activeCanvas else { return [] }
+        var out: [PaletteCommand] = [
+            PaletteCommand(id: "canvas.pin", title: doc.isPinned ? "Unpin Canvas" : "Pin Canvas", group: .canvas,
+                           icon: doc.isPinned ? "pin.slash" : "pin", keywords: "favorite") {
+                c.controller.setPinned(doc.id, !doc.isPinned)
+            },
+            PaletteCommand(id: "canvas.archive", title: doc.isArchived ? "Unarchive Canvas" : "Archive Canvas", group: .canvas,
+                           icon: "archivebox", keywords: "hide") { c.setArchived(doc.id, !doc.isArchived) },
+            PaletteCommand(id: "canvas.copyMarkdown", title: "Copy Canvas as Markdown", group: .canvas, icon: "doc.on.doc",
+                           keywords: "export clipboard") { c.copyCanvasMarkdown() },
+        ]
+        for policy in PermissionPolicy.allCases {
+            out.append(PaletteCommand(
+                id: "canvas.permission.\(policy.rawValue)",
+                title: "Permissions: \(policy.shortLabel)",
+                subtitle: doc.permissionPolicy == policy ? "Current · \(policy.longLabel)" : policy.longLabel,
+                group: .canvas,
+                icon: policy.iconName,
+                keywords: "permission policy auto turbo default review ask"
+            ) {
+                c.setPolicy(policy)
+                c.controller.updatePreferences { $0.defaultPermissionPolicy = policy }
+            })
+        }
         if c.isPageMode {
             out.append(PaletteCommand(id: "canvas.back", title: "Back to Canvas", group: .canvas, icon: "arrow.down.right.and.arrow.up.left",
                                       shortcut: "esc") { c.exitPage() })
@@ -226,7 +292,39 @@ final class CommandPaletteModel: ObservableObject {
                 PaletteCommand(id: "canvas.zoomOut", title: "Zoom Out", group: .canvas, icon: "minus.magnifyingglass", shortcut: "⌘-") {
                     AppDelegate.shared?.zoomOut(nil)
                 },
+                PaletteCommand(id: "canvas.undo",
+                               title: c.controller.undoLabel(in: c.activeCanvasId).map { "Undo \($0)" } ?? "Undo",
+                               group: .canvas, icon: "arrow.uturn.backward",
+                               shortcut: "⌘Z", keywords: "revert restore ⌃Z") { c.undoCanvas() },
+                PaletteCommand(id: "canvas.redo",
+                               title: c.controller.redoLabel(in: c.activeCanvasId).map { "Redo \($0)" } ?? "Redo",
+                               group: .canvas, icon: "arrow.uturn.forward",
+                               shortcut: "⌘⇧Z", keywords: "redo ⌃Y ⌃⇧Z") { c.redoCanvas() },
+                PaletteCommand(id: "canvas.selectAll", title: "Select All Cards", group: .canvas, icon: "checkmark.square.on.square",
+                               shortcut: "⌘A", keywords: "multi select marquee") { c.selectAllBlocks() },
+                PaletteCommand(id: "canvas.askBoth", title: "Ask Both Agents (Antigravity + Claude)",
+                               group: .canvas, icon: "rectangle.split.2x1", keywords: "dual parallel compare") {
+                    let draft = c.composerDraftText.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !draft.isEmpty {
+                        c.composerDraftText = ""
+                        _ = c.submitDualPrompt(draft, parentId: c.selectedBlockId)
+                    } else {
+                        c.focusComposer()
+                        c.controller.showToast("Type a prompt then click Both", icon: "rectangle.split.2x1")
+                    }
+                },
             ]
+            if c.selectedBlockIds.count >= 2 {
+                out.append(PaletteCommand(id: "canvas.merge", title: "Merge Selected Cards with AI", group: .canvas,
+                                          icon: "sparkles.rectangle.stack", keywords: "combine summarize") {
+                    c.mergeSelectedBlocks(instruction: "Synthesize and merge these selected cards into one clear summary.",
+                                          keepOriginals: true, agent: c.composerAgent, model: nil, effort: nil)
+                })
+                out.append(PaletteCommand(id: "canvas.combine", title: "Quick Combine Selected Cards", group: .canvas,
+                                          icon: "arrow.triangle.merge", keywords: "concatenate local instant") {
+                    c.quickCombineSelectedBlocks(keepOriginals: true)
+                })
+            }
         }
         let focusId = c.pageBlockId ?? c.selectedBlockId
         if let id = focusId, let block = c.activeCanvas?.block(id) {
@@ -251,6 +349,14 @@ final class CommandPaletteModel: ObservableObject {
                     c.setCardColor(id, color: color)
                 })
             }
+            if !block.status.isActive {
+                let target = block.agent.opposite
+                out.append(PaletteCommand(id: "canvas.handoff", title: "Hand Off to \(target.displayName) & Continue",
+                                          subtitle: WorkspaceController.title(from: block.promptText),
+                                          group: .canvas, agentIcon: target, keywords: "switch review implement cross-agent") {
+                    c.prepareAgentHandoff(from: id)
+                })
+            }
             if block.cardColor != .default, (c.activeCanvas?.subtreeIds(of: id).count ?? 1) > 1 {
                 out.append(PaletteCommand(id: "canvas.colorBranch", title: "Apply \(block.cardColor.label) to Branch", group: .canvas,
                                           icon: "arrow.triangle.branch", swatch: block.cardColor, keywords: "card color descendants") {
@@ -261,7 +367,7 @@ final class CommandPaletteModel: ObservableObject {
         return out
     }
 
-    private func agentCommands(_ c: WorkspaceController) -> [PaletteCommand] {
+    private func agentCommands(_ c: WindowSession) -> [PaletteCommand] {
         var out: [PaletteCommand] = []
         for p in AgentProvider.allCases {
             let state = c.agents.state(p)
@@ -276,33 +382,33 @@ final class CommandPaletteModel: ObservableObject {
                                               subtitle: p.displayName + (choice.value == current ? " · Current" : ""),
                                               group: .agents, agentIcon: p,
                                               keywords: "\(choice.value) \(choice.description ?? "")") {
-                        c.rememberComposerChoice(agent: p, model: choice.value, effort: nil)
+                        c.controller.rememberComposerChoice(agent: p, model: choice.value, effort: nil)
                         c.setCanvasDefaultAgent(p)
-                        c.showToast("\(p.displayName) · \(choice.name)", icon: "cpu")
+                        c.controller.showToast("\(p.displayName) · \(choice.name)", icon: "cpu")
                     })
                 }
             }
             out.append(PaletteCommand(id: "agent.test.\(p.rawValue)", title: "Test \(p.displayName) Connection", group: .agents,
-                                      icon: "bolt.horizontal.circle", keywords: "ping check status") { c.testAgentConnection(p) })
+                                      icon: "bolt.horizontal.circle", keywords: "ping check status") { c.controller.testAgentConnection(p) })
             out.append(PaletteCommand(id: "agent.restart.\(p.rawValue)", title: "Restart \(p.displayName)", group: .agents,
-                                      icon: "arrow.clockwise.circle", keywords: "reconnect relaunch") { c.restartAgent(p) })
+                                      icon: "arrow.clockwise.circle", keywords: "reconnect relaunch") { c.controller.restartAgent(p) })
             if case .authNeeded = state {
                 out.append(PaletteCommand(id: "agent.signin.\(p.rawValue)", title: "Sign in to \(p.displayName)…", group: .agents,
-                                          icon: "person.crop.circle.badge.checkmark", keywords: "login auth") { c.signIn(p) })
+                                          icon: "person.crop.circle.badge.checkmark", keywords: "login auth") { c.controller.signIn(p) })
             }
         }
         return out
     }
 
-    private func canvasListCommands(_ c: WorkspaceController) -> [PaletteCommand] {
-        c.summaries.filter { $0.id != c.activeCanvasId }.map { s in
+    private func canvasListCommands(_ c: WindowSession) -> [PaletteCommand] {
+        c.controller.summaries.filter { $0.id != c.activeCanvasId && !$0.isArchived }.map { s in
             PaletteCommand(id: "canvas.jump.\(s.id.uuidString)", title: "Jump to Canvas: \(s.title)",
                            subtitle: s.workspacePath.map { ($0 as NSString).abbreviatingWithTildeInPath } ?? "\(s.blockCount) blocks",
                            group: .canvases, icon: "square.on.square") { c.selectCanvas(s.id) }
         }
     }
 
-    private func blockCommands(_ c: WorkspaceController) -> [PaletteCommand] {
+    private func blockCommands(_ c: WindowSession) -> [PaletteCommand] {
         guard let doc = c.activeCanvas else { return [] }
         let ordered = doc.blocks.sorted { $0.createdAt > $1.createdAt }
         return ordered.map { b in
@@ -326,7 +432,7 @@ final class CommandPaletteModel: ObservableObject {
 // MARK: - View
 
 struct CommandPaletteView: View {
-    @EnvironmentObject var controller: WorkspaceController
+    @EnvironmentObject var session: WindowSession
     @ObservedObject var model: CommandPaletteModel
     @FocusState private var fieldFocused: Bool
 
@@ -372,7 +478,7 @@ struct CommandPaletteView: View {
             Rectangle().fill(Theme.hairline).frame(height: 1)
 
             if model.results.isEmpty {
-                Text(model.scope == .blocks && controller.activeCanvas?.blocks.isEmpty != false ? "No blocks on this canvas yet"
+                Text(model.scope == .blocks && session.activeCanvas?.blocks.isEmpty != false ? "No blocks on this canvas yet"
                                                                                               : "No matches")
                     .font(.system(size: 12.5))
                     .foregroundStyle(Theme.textTertiary)

@@ -125,11 +125,13 @@ struct ToolCallCardView: View {
     }
 }
 
-/// Unified red/green line diff.
+/// Unified red/green line diff with optional inline review comment trigger.
 struct DiffView: View {
     let diff: FileDiffRecord
     let displayPath: String
+    var onCommentLine: ((Int, String) -> Void)? = nil
     @State private var showAll = false
+    @State private var hoveredLineId: Int? = nil
 
     enum Kind { case context, added, removed, gap }
     struct Line: Identifiable { let id: Int; let kind: Kind; let text: String }
@@ -155,6 +157,16 @@ struct DiffView: View {
             VStack(alignment: .leading, spacing: 0) {
                 ForEach(shown) { line in
                     HStack(alignment: .top, spacing: 6) {
+                        if let onCommentLine, line.kind != .gap {
+                            Button { onCommentLine(line.id + 1, line.text) } label: {
+                                Image(systemName: "plus.bubble")
+                                    .font(.system(size: 9.5, weight: .semibold))
+                                    .foregroundStyle(hoveredLineId == line.id ? Theme.accent : .clear)
+                                    .frame(width: 14, height: 14)
+                            }
+                            .buttonStyle(.plain)
+                            .help("Add inline review comment to composer")
+                        }
                         Text(prefix(line.kind)).foregroundStyle(color(line.kind)).frame(width: 10, alignment: .leading)
                         Text(line.text.isEmpty ? " " : line.text)
                             .foregroundStyle(line.kind == .gap ? Theme.textTertiary : Theme.textPrimary)
@@ -163,6 +175,7 @@ struct DiffView: View {
                     .font(.system(size: 11.5, design: .monospaced))
                     .padding(.horizontal, 10).padding(.vertical, 1)
                     .background(background(line.kind))
+                    .onHover { isIn in hoveredLineId = isIn ? line.id : (hoveredLineId == line.id ? nil : hoveredLineId) }
                 }
             }
             .textSelection(.enabled)

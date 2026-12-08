@@ -35,6 +35,7 @@ enum CalloutKind: String, Equatable, CaseIterable, Sendable {
 indirect enum MDBlock: Equatable {
     case heading(level: Int, text: String)
     case paragraph(String)
+    case mathBlock(String)
     case code(language: String?, code: String, closed: Bool)
     case quote([MDBlock])
     case callout(kind: CalloutKind, blocks: [MDBlock])
@@ -165,7 +166,21 @@ enum MarkdownParser {
     }
 
     static func startsBlock(_ line: String) -> Bool {
-        fence(line) != nil || heading(line) != nil || isRule(line) || isQuote(line) || listMarker(line) != nil
+        fence(line) != nil || heading(line) != nil || isRule(line) || isQuote(line)
+            || listMarker(line) != nil || mathFenceStart(line) != nil
+    }
+
+    /// Detects `$$`, `\[`, or standalone `\begin{env}` math block starts.
+    static func mathFenceStart(_ line: String) -> String? {
+        guard indent(line) <= 3 else { return nil }
+        let t = line.trimmingCharacters(in: .whitespaces)
+        if t.hasPrefix("$$") { return "$$" }
+        if t.hasPrefix("\\[") { return "\\[" }
+        let envs = ["aligned", "align*", "align", "equation*", "equation", "cases", "pmatrix", "bmatrix", "vmatrix", "gathered"]
+        for env in envs {
+            if t.hasPrefix("\\begin{\(env)}") { return "\\end{\(env)}" }
+        }
+        return nil
     }
 
     // MARK: Block parsing
@@ -203,6 +218,80 @@ enum MarkdownParser {
                 let lang = f.info.split(separator: " ").first.map(String.init)
                 blocks.append(.code(language: lang?.isEmpty == false ? lang : nil, code: code.joined(separator: "\n"), closed: closed))
                 continue
+            }
+
+            if let opener = mathFenceStart(line) {
+                flushPara()
+                let t = line.trimmingCharacters(in: .whitespaces)
+                if opener == "$$" {
+                    let afterOpen = String(t.dropFirst(2))
+                    if let closeRange = afterOpen.range(of: "$$"), afterOpen[closeRange.upperBound...].trimmingCharacters(in: .whitespaces).isEmpty {
+                        blocks.append(.mathBlock(String(afterOpen[..<closeRange.lowerBound]).trimmingCharacters(in: .whitespacesAndNewlines)))
+                        i += 1
+                        continue
+                    }
+                    var body: [String] = []
+                    if !afterOpen.trimmingCharacters(in: .whitespaces).isEmpty { body.append(afterOpen) }
+                    i += 1
+                    while i < lines.count {
+                        let lt = lines[i].trimmingCharacters(in: .whitespaces)
+                        if lt == "$$" { i += 1; break }
+                        if lt.hasSuffix("$$") {
+                            let part = String(lt.dropLast(2))
+                            if !part.isEmpty { body.append(part) }
+                            i += 1
+                            break
+                        }
+                        body.append(lines[i])
+                        i += 1
+                    }
+                    let tex = body.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !tex.isEmpty { blocks.append(.mathBlock(tex)) }
+                    continue
+                } else if opener == "\\[" {
+                    let afterOpen = String(t.dropFirst(2))
+                    if let closeRange = afterOpen.range(of: "\\]"), afterOpen[closeRange.upperBound...].trimmingCharacters(in: .whitespaces).isEmpty {
+                        blocks.append(.mathBlock(String(afterOpen[..<closeRange.lowerBound]).trimmingCharacters(in: .whitespacesAndNewlines)))
+                        i += 1
+                        continue
+                    }
+                    var body: [String] = []
+                    if !afterOpen.trimmingCharacters(in: .whitespaces).isEmpty { body.append(afterOpen) }
+                    i += 1
+                    while i < lines.count {
+                        let lt = lines[i].trimmingCharacters(in: .whitespaces)
+                        if lt == "\\]" { i += 1; break }
+                        if lt.hasSuffix("\\]") {
+                            let part = String(lt.dropLast(2))
+                            if !part.isEmpty { body.append(part) }
+                            i += 1
+                            break
+                        }
+                        body.append(lines[i])
+                        i += 1
+                    }
+                    let tex = body.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !tex.isEmpty { blocks.append(.mathBlock(tex)) }
+                    continue
+                } else {
+                    // \begin{env} ... \end{env}
+                    let endToken = opener
+                    if t.contains(endToken) {
+                        blocks.append(.mathBlock(t))
+                        i += 1
+                        continue
+                    }
+                    var body: [String] = [t]
+                    i += 1
+                    while i < lines.count {
+                        let lt = lines[i].trimmingCharacters(in: .whitespaces)
+                        body.append(lt)
+                        i += 1
+                        if lt.contains(endToken) { break }
+                    }
+                    blocks.append(.mathBlock(body.joined(separator: "\n")))
+                    continue
+                }
             }
 
             if let (level, text) = heading(line) { flushPara(); blocks.append(.heading(level: level, text: text)); i += 1; continue }

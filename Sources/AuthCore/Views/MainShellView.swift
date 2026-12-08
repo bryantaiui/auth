@@ -4,18 +4,44 @@ import SwiftUI
 /// Collapsible sidebar + context-aware toolbar + Canvas/Page zoomable container.
 struct MainShellView: View {
     @EnvironmentObject var controller: WorkspaceController
+    @EnvironmentObject var session: WindowSession
 
     var body: some View {
         ZStack(alignment: .top) {
             shell
-            if controller.paletteScope != nil {
-                Color.black.opacity(0.28)
+            if session.paletteScope != nil {
+                Color.black.opacity(0.32)
                     .ignoresSafeArea()
                     .contentShape(Rectangle())
-                    .onTapGesture { controller.closePalette() }
+                    .onTapGesture { session.closePalette() }
                     .transition(.opacity)
-                CommandPaletteView(model: controller.palette)
+                CommandPaletteView(model: session.palette)
                     .padding(.top, 84)
+                    .transition(.opacity.combined(with: .scale(scale: 0.98, anchor: .top)))
+            }
+            if session.showUsageModal {
+                Color.black.opacity(0.42)
+                    .ignoresSafeArea()
+                    .contentShape(Rectangle())
+                    .onTapGesture { session.showUsageModal = false }
+                    .transition(.opacity)
+                UsageDashboardView(quotaService: controller.quotaService)
+                    .environmentObject(controller)
+                    .environmentObject(session)
+                    .environmentObject(controller.agents)
+                    .padding(.top, 72)
+                    .transition(.opacity.combined(with: .scale(scale: 0.98, anchor: .top)))
+            }
+            if let groupId = session.compareVariantGroupId {
+                Color.black.opacity(0.45)
+                    .ignoresSafeArea()
+                    .contentShape(Rectangle())
+                    .onTapGesture { session.compareVariantGroupId = nil }
+                    .transition(.opacity)
+                VariantCompareView(groupId: groupId)
+                    .environmentObject(controller)
+                    .environmentObject(session)
+                    .padding(.top, 56)
                     .transition(.opacity.combined(with: .scale(scale: 0.98, anchor: .top)))
             }
         }
@@ -28,39 +54,68 @@ struct MainShellView: View {
                     .allowsHitTesting(false)
             }
         }
-        .animation(.easeOut(duration: 0.14), value: controller.paletteScope)
+        .animation(.easeOut(duration: 0.14), value: session.paletteScope)
+        .animation(.easeOut(duration: 0.16), value: session.showUsageModal)
         .animation(.spring(response: 0.3, dampingFraction: 0.85), value: controller.toast)
         .background(Theme.canvasBackground)
         .ignoresSafeArea()
         .frame(minWidth: 960, minHeight: 640)
         .preferredColorScheme(controller.preferences.appearance.colorScheme)
+        .background(WindowAccessor { session.window = $0 })
     }
 
     private var shell: some View {
         HStack(spacing: 0) {
-            if controller.preferences.sidebarVisible {
-                SidebarView()
-                    .frame(width: Theme.sidebarWidth)
-                    .transition(.move(edge: .leading))
-                Rectangle().fill(Theme.divider).frame(width: 1)
+            if session.sidebarVisible {
+                HStack(spacing: 0) {
+                    SidebarView()
+                        .frame(width: Theme.sidebarWidth)
+                    Rectangle().fill(Theme.divider).frame(width: 1)
+                }
+                .contentShape(Rectangle())
+                .transition(.move(edge: .leading))
+                .zIndex(25)
             }
             VStack(spacing: 0) {
-                TopBarView(camera: controller.camera)
-                    .frame(height: Theme.toolbarHeight)
-                Rectangle().fill(Theme.divider).frame(height: 1)
+                VStack(spacing: 0) {
+                    TopBarView(camera: session.camera)
+                        .frame(height: Theme.toolbarHeight)
+                    Rectangle().fill(Theme.divider).frame(height: 1)
+                }
+                .zIndex(30)
                 ZStack(alignment: .top) {
-                    if let doc = controller.activeCanvas {
-                        ZoomContainerView(camera: controller.camera, zoom: controller.zoom, doc: doc)
+                    if let doc = session.activeCanvas {
+                        // AppKit-level hit clip: cards panned above the canvas can never take top-bar clicks.
+                        HitClippedView {
+                            ZoomContainerView(camera: session.camera, zoom: session.zoom, doc: doc)
+                                .environmentObject(controller)
+                                .environmentObject(session)
+                                .environmentObject(controller.agents)
+                        }
                     } else {
                         Theme.canvasBackground
                     }
                     if let p = controller.signInProvider { SignInBanner(provider: p) }
+                    if controller.preferences.showPerformanceHUD && !session.isPageMode {
+                        PerformanceHUDView(monitor: controller.resourceMonitor)
+                            .padding(.top, 12)
+                            .padding(.trailing, 14)
+                            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topTrailing)
+                            .allowsHitTesting(false)
+                    }
                 }
+                .clipped()
+                .contentShape(Rectangle())
+                .zIndex(0)
             }
-            if controller.preferences.terminalVisible {
-                Rectangle().fill(Theme.divider).frame(width: 1)
-                RightTerminalPane(model: controller.terminal)
-                    .transition(.move(edge: .trailing))
+            if session.rightPaneVisible {
+                HStack(spacing: 0) {
+                    Rectangle().fill(Theme.divider).frame(width: 1)
+                    RightAuxiliaryPane()
+                }
+                .contentShape(Rectangle())
+                .transition(.move(edge: .trailing))
+                .zIndex(25)
             }
         }
     }
@@ -70,6 +125,7 @@ struct MainShellView: View {
 
 struct ZoomContainerView: View {
     @EnvironmentObject var controller: WorkspaceController
+    @EnvironmentObject var session: WindowSession
     @ObservedObject var camera: CanvasCamera
     @ObservedObject var zoom: ZoomState
     let doc: CanvasDocument
@@ -77,16 +133,16 @@ struct ZoomContainerView: View {
     var body: some View {
         GeometryReader { geo in
             let full = CGRect(origin: .zero, size: geo.size)
-            let inPage = controller.pageBlockId != nil
+            let inPage = session.pageBlockId != nil
             let p = clamp(inPage && zoom.morphProgress.isFinite ? zoom.morphProgress : 0, 0, 1.05)
             let charge = clamp(inPage && zoom.exitCharge.isFinite ? zoom.exitCharge : 0, 0, 1)
             ZStack(alignment: .topLeading) {
-                InfiniteCanvasView(camera: camera, doc: doc, interactive: !inPage && controller.paletteScope == nil)
+                InfiniteCanvasView(camera: camera, doc: doc, interactive: !inPage && session.paletteScope == nil)
                     .scaleEffect(max(0.5, 1 + 0.04 * p * (1 - charge)))
                     .opacity(Double(clamp(lerp(1, 0.15, p) + 0.45 * charge * p, 0, 1)))
                     .allowsHitTesting(!inPage)
 
-                if let id = controller.pageBlockId {
+                if let id = session.pageBlockId {
                     ZStack {
                         BlockPageView(blockId: id)
                             .id(id)
@@ -100,9 +156,9 @@ struct ZoomContainerView: View {
                         .allowsHitTesting(false)
 
                     PageGestureHost(isEnabled: !zoom.isMorphing || zoom.morphProgress > 0.5,
-                                    onCharge: { controller.updateExitCharge($0) },
-                                    onCommit: { controller.commitExitCharge() },
-                                    onSnapBack: { controller.snapBackExitCharge() })
+                                    onCharge: { session.updateExitCharge($0) },
+                                    onCommit: { session.commitExitCharge() },
+                                    onSnapBack: { session.snapBackExitCharge() })
                         .frame(width: geo.size.width, height: geo.size.height)
                         .allowsHitTesting(false)
                 }
@@ -204,6 +260,7 @@ struct ExitHint: View {
 
 struct SignInBanner: View {
     @EnvironmentObject var controller: WorkspaceController
+    @EnvironmentObject var session: WindowSession
     let provider: AgentProvider
 
     var body: some View {
@@ -218,4 +275,25 @@ struct SignInBanner: View {
         .overlay(Capsule().strokeBorder(Theme.warning.opacity(0.4)))
         .padding(.top, 12)
     }
+}
+
+/// Hands the hosting `NSWindow` to the session (key-window routing of menus and shortcuts).
+struct WindowAccessor: NSViewRepresentable {
+    let onWindow: (NSWindow?) -> Void
+
+    final class Probe: NSView {
+        var onWindow: ((NSWindow?) -> Void)?
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            onWindow?(window)
+        }
+    }
+
+    func makeNSView(context: Context) -> Probe {
+        let v = Probe()
+        v.onWindow = onWindow
+        return v
+    }
+
+    func updateNSView(_ nsView: Probe, context: Context) { nsView.onWindow = onWindow }
 }

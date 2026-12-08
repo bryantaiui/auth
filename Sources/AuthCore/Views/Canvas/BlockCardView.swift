@@ -1,38 +1,174 @@
 import AppKit
 import SwiftUI
 
-/// Variable-height card for one prompt + full AI response on the 2D canvas.
-struct BlockCardView: View {
+/// Card for one prompt + full AI response on the 2D canvas. Auto-height cards grow to their full
+/// content (never clamped by the viewport); custom-height cards scroll their body inside the card.
+struct BlockCardView: View, Equatable {
     @EnvironmentObject var controller: WorkspaceController
-    @ObservedObject var camera: CanvasCamera
+    @EnvironmentObject var session: WindowSession
     let block: BlockNode
     let isSelected: Bool
     let isOnActivePath: Bool
     let childCount: Int
-    let scale: Double
+    var workspace: String? = nil
+    var isOccluded: Bool = false
+    var isConnectTarget: Bool = false
+    let interactionScale: () -> Double
+    let currentHeights: () -> [UUID: CGFloat]
+    let onHeightMeasured: (UUID, CGFloat) -> Void
+    let onInteractChange: (UUID?) -> Void
+    let onHoverChange: (UUID, Bool) -> Void
+
+    static func == (lhs: BlockCardView, rhs: BlockCardView) -> Bool {
+        lhs.block == rhs.block
+            && lhs.isSelected == rhs.isSelected
+            && lhs.isOnActivePath == rhs.isOnActivePath
+            && lhs.childCount == rhs.childCount
+            && lhs.workspace == rhs.workspace
+            && lhs.isOccluded == rhs.isOccluded
+            && lhs.isConnectTarget == rhs.isConnectTarget
+    }
 
     @State private var hovering = false
     @State private var dragOrigin: CanvasPoint?
+    @State private var groupDragOrigins: [UUID: CanvasPoint] = [:]
+    @State private var dragUndoSnapshot: CanvasSnapshot?
     @State private var showBranchComposer = false
     @State private var showColorPopover = false
-    /// Edge under the pointer (`true` = left) and the in-flight resize origin.
-    @State private var hoveredEdge: Bool?
-    @State private var resizeOrigin: (x: Double, width: CGFloat, left: Bool)?
+    @State private var hoveredEdge: ResizeEdge?
+    @State private var activeEdge: ResizeEdge?
+    @State private var resizeOrigin: (position: CanvasPoint, size: CGSize)?
+    @State private var resizeUndoSnapshot: CanvasSnapshot?
+    @State private var scrollContentHeight: CGFloat = 0
 
     private var cardWidth: CGFloat { TreeLayoutEngine.width(for: block) }
+    private var customHeight: CGFloat? { TreeLayoutEngine.customHeight(for: block) }
     private var tint: Theme.CardTint? { Theme.cardTint(block.cardColor) }
+    private var shape: RoundedRectangle { RoundedRectangle(cornerRadius: Theme.cardRadius, style: .continuous) }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            header
-            Text(block.promptText)
-                .font(.system(size: 14, weight: .semibold))
-                .foregroundStyle(Theme.textPrimary)
-                .fixedSize(horizontal: false, vertical: true)
-                .padding(.horizontal, 10).padding(.vertical, 7)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(Theme.subtleFill))
+        sized
+            .background(cardSurface)
+            .overlay(shape.strokeBorder(borderColor, lineWidth: (isSelected || isConnectTarget) ? 2.0 : 1))
+            .contentShape(shape)
+            .overlay { resizeHandles }
+            .overlay { connectorPorts }
+            .overlay(alignment: .trailing) { branchButton }
+            .onHover {
+                hovering = $0
+                onHoverChange(block.id, $0)
+            }
+            .gesture(dragGesture)
+            .simultaneousGesture(TapGesture(count: 2).onEnded {
+                let mods = NSEvent.modifierFlags
+                if !mods.contains(.command) && !mods.contains(.shift)
+                    && hoveredEdge == nil && activeEdge == nil
+                    && session.connectingFromBlockId == nil {
+                    session.enterPage(block.id)
+                }
+            })
+            .simultaneousGesture(TapGesture(count: 1).onEnded {
+                if let from = session.connectingFromBlockId {
+                    if from != block.id {
+                        _ = session.addConnector(from: from, to: block.id)
+                    } else {
+                        session.cancelConnectModes()
+                    }
+                    return
+                }
+                let mods = NSEvent.modifierFlags
+                if mods.contains(.command) || mods.contains(.shift) {
+                    session.toggleSelect(block.id)
+                } else {
+                    session.select(block.id)
+                }
+            })
+            .contextMenu { contextMenu }
+            .popover(isPresented: $showColorPopover, arrowEdge: .top) {
+                AuthPopoverContainer {
+                    CardColorPopover(blockId: block.id, current: block.cardColor) { showColorPopover = false }
+                        .environmentObject(controller)
+                        .environmentObject(session)
+                }
+            }
+    }
 
+    // MARK: Height modes
+
+    @ViewBuilder private var sized: some View {
+        if let h = customHeight {
+            VStack(alignment: .leading, spacing: 10) {
+                header
+                promptView
+                ScrollView(.vertical, showsIndicators: true) {
+                    VStack(alignment: .leading, spacing: 10) {
+                        responseBody
+                        footer
+                    }
+                    .padding(.bottom, 8)
+                    .background(GeometryReader { g in
+                        Color.clear
+                            .onAppear { scrollContentHeight = g.size.height }
+                            .onChange(of: g.size.height) { _, v in scrollContentHeight = v }
+                    })
+                }
+                .overlay(alignment: .bottom) { bottomFade(visibleHeight: h) }
+            }
+            .padding(14)
+            .frame(width: cardWidth, height: h, alignment: .topLeading)
+            .clipShape(shape)
+        } else {
+            VStack(alignment: .leading, spacing: 10) {
+                header
+                promptView
+                responseBody
+                Spacer(minLength: 0)
+                footer
+            }
+            .padding(14)
+            .frame(width: cardWidth, alignment: .topLeading)
+            .frame(minHeight: TreeLayoutEngine.cardHeight, alignment: .topLeading)
+            // Never let the viewport propose a height cap (bug 2c / 2h): measure the true height.
+            .fixedSize(horizontal: false, vertical: true)
+            .background(
+                GeometryReader { g in
+                    Color.clear
+                        .onAppear { onHeightMeasured(block.id, g.size.height) }
+                        .onChange(of: g.size.height) { _, h in onHeightMeasured(block.id, h) }
+                }
+            )
+        }
+    }
+
+    @ViewBuilder private func bottomFade(visibleHeight: CGFloat) -> some View {
+        // Rough overflow check: content taller than the scroll area left under header + prompt.
+        if scrollContentHeight > visibleHeight * 0.55 {
+            LinearGradient(colors: [Theme.cardBackground.opacity(0), tint.map { _ in Theme.cardBackground } ?? Theme.cardBackground],
+                           startPoint: .top, endPoint: .bottom)
+                .frame(height: 28)
+                .allowsHitTesting(false)
+        }
+    }
+
+    // MARK: Pieces
+
+    private var promptView: some View {
+        Text(block.promptText)
+            .font(Theme.font(14, weight: .semibold))
+            .foregroundStyle(Theme.textPrimary)
+            .lineLimit(customHeight == nil ? nil : 4)
+            .fixedSize(horizontal: false, vertical: true)
+            .padding(.horizontal, 10).padding(.vertical, 7)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(Theme.subtleFill))
+    }
+
+    @ViewBuilder private var responseBody: some View {
+        if block.status.isActive, let buf = controller.streamingStore.buffer(for: block.id) {
+            LiveStreamingCardBody(buffer: buf, block: block, workspace: workspace) {
+                session.restartAndRetryBlock(block.id)
+            }
+        } else {
             if !block.thinkingText.isEmpty && block.responseMarkdown.isEmpty {
                 HStack(spacing: 6) {
                     Image(systemName: "brain").font(.system(size: 11))
@@ -41,10 +177,10 @@ struct BlockCardView: View {
                 }
                 .foregroundStyle(Theme.textTertiary)
             }
-
             if !block.responseMarkdown.isEmpty {
                 MarkdownContentView(markdown: block.responseMarkdown, bodySize: 13, selectable: false,
-                                    workspace: controller.activeCanvas?.workspacePath)
+                                    workspace: workspace)
+                    .equatable()
                     .frame(maxWidth: .infinity, alignment: .leading)
             } else {
                 Text(placeholderText)
@@ -54,83 +190,36 @@ struct BlockCardView: View {
                     .fixedSize(horizontal: false, vertical: true)
                     .frame(maxWidth: .infinity, alignment: .topLeading)
             }
-
-            Spacer(minLength: 0)
-            footer
         }
-        .padding(14)
-        .frame(width: cardWidth, alignment: .topLeading)
-        .frame(minHeight: TreeLayoutEngine.cardHeight, alignment: .topLeading)
-        .background(
-            GeometryReader { g in
-                Color.clear
-                    .onAppear { camera.updateCardHeight(block.id, g.size.height) }
-                    .onChange(of: g.size.height) { _, h in camera.updateCardHeight(block.id, h) }
-            }
-        )
-        .background(cardSurface)
-        .overlay(
-            RoundedRectangle(cornerRadius: Theme.cardRadius, style: .continuous)
-                .strokeBorder(borderColor, lineWidth: isSelected ? 1.8 : 1)
-        )
-        .contentShape(RoundedRectangle(cornerRadius: Theme.cardRadius))
-        .overlay(alignment: .leading) { resizeEdge(left: true) }
-        .overlay(alignment: .trailing) { resizeEdge(left: false) }
-        .overlay(alignment: .trailing) { branchButton }
-        .onHover {
-            hovering = $0
-            if $0 { camera.hoveredBlockId = block.id } else if camera.hoveredBlockId == block.id { camera.hoveredBlockId = nil }
-        }
-        .gesture(dragGesture)
-        .simultaneousGesture(TapGesture(count: 2).onEnded {
-            // A double-click on a resize edge resets the width instead of opening the page.
-            if hoveredEdge == nil && resizeOrigin == nil { controller.enterPage(block.id) }
-        })
-        .simultaneousGesture(TapGesture(count: 1).onEnded { controller.select(block.id) })
-        .contextMenu { contextMenu }
     }
-
-    // MARK: Pieces
 
     private var header: some View {
         HStack(spacing: 6) {
             AgentIconView(provider: block.agent, size: 14)
             Text(block.agent.displayName)
-                .font(.system(size: 11.5, weight: .semibold))
+                .font(Theme.font(11.5, weight: .semibold))
                 .foregroundStyle(Theme.agentColor(block.agent))
             if let model = block.modelName ?? block.modelId {
                 Text(model)
-                    .font(.system(size: 10.5, weight: .medium))
+                    .font(Theme.font(10.5, weight: .medium))
                     .foregroundStyle(Theme.textTertiary)
                     .lineLimit(1)
                     .padding(.horizontal, 6).padding(.vertical, 1.5)
                     .background(Capsule().fill(Theme.subtleFill))
             }
             Spacer(minLength: 4)
-            StatusIndicator(status: block.status)
-            if hovering || isSelected || block.cardColor != .default || showColorPopover {
-                Button { showColorPopover = true } label: {
-                    Group {
-                        if let tint {
-                            Circle().fill(tint.accent).frame(width: 10, height: 10)
-                        } else {
-                            Image(systemName: "paintpalette").font(.system(size: 10.5, weight: .medium))
-                        }
-                    }
-                    .frame(width: 22, height: 22)
-                    .background(Circle().fill(Theme.subtleFill))
-                }
-                .buttonStyle(.plain)
-                .foregroundStyle(Theme.textTertiary)
-                .help("Card Color")
-                .popover(isPresented: $showColorPopover, arrowEdge: .bottom) {
-                    AuthPopoverContainer {
-                        CardColorPopover(blockId: block.id, current: block.cardColor) { showColorPopover = false }
-                            .environmentObject(controller)
-                    }
+            if block.revisionCount > 1 {
+                RevisionSwitcherPill(current: block.currentRevisionIndex + 1,
+                                     total: block.revisionCount,
+                                     disabled: block.status.isActive) { delta in
+                    session.stepBlockRevision(block.id, delta: delta)
                 }
             }
-            Button { controller.enterPage(block.id) } label: {
+            StatusIndicator(status: block.status, isOccluded: isOccluded)
+            if let tint {
+                Circle().fill(tint.accent).frame(width: 8, height: 8).help(block.cardColor.label)
+            }
+            Button { session.enterPage(block.id) } label: {
                 Image(systemName: "arrow.up.left.and.arrow.down.right")
                     .font(.system(size: 10, weight: .semibold))
                     .frame(width: 22, height: 22)
@@ -145,8 +234,30 @@ struct BlockCardView: View {
     @ViewBuilder private var footer: some View {
         let hasThinking = !block.thinkingText.isEmpty && !block.responseMarkdown.isEmpty
         let files = block.touchedFiles.count
-        if hasThinking || !block.toolCalls.isEmpty || files > 0 || childCount > 0 {
+        let failLabel = block.status == .error ? block.failureKind?.badgeLabel : nil
+        let gid = block.variantGroupId
+        if hasThinking || !block.toolCalls.isEmpty || files > 0 || childCount > 0 || failLabel != nil || gid != nil {
             HStack(spacing: 6) {
+                if let failLabel {
+                    Text(failLabel)
+                        .font(.system(size: 10, weight: .semibold))
+                        .foregroundStyle(Theme.danger)
+                        .padding(.horizontal, 6).padding(.vertical, 2)
+                        .background(Capsule().fill(Theme.danger.opacity(0.14)))
+                }
+                if let gid {
+                    Button { session.openVariantCompare(gid) } label: {
+                        HStack(spacing: 3) {
+                            Image(systemName: "square.split.2x1").font(.system(size: 9, weight: .semibold))
+                            Text("Compare").font(.system(size: 10, weight: .semibold))
+                        }
+                        .foregroundStyle(Theme.accent)
+                        .padding(.horizontal, 6).padding(.vertical, 2)
+                        .background(Capsule().fill(Theme.accent.opacity(0.14)))
+                    }
+                    .buttonStyle(.plain)
+                    .help("Compare Antigravity vs Claude variant changes")
+                }
                 if hasThinking { pill("Thought", "brain") }
                 if !block.toolCalls.isEmpty { pill("\(block.toolCalls.count) tool\(block.toolCalls.count == 1 ? "" : "s")", "wrench.and.screwdriver") }
                 if files > 0 { pill("\(files) file\(files == 1 ? "" : "s")", "doc.text") }
@@ -168,7 +279,7 @@ struct BlockCardView: View {
     }
 
     @ViewBuilder private var branchButton: some View {
-        if (hovering || showBranchComposer) && hoveredEdge != false && resizeOrigin == nil {
+        if (hovering || showBranchComposer) && hoveredEdge == nil && activeEdge == nil {
             Button { showBranchComposer = true } label: {
                 Image(systemName: "plus")
                     .font(.system(size: 11, weight: .bold))
@@ -184,36 +295,30 @@ struct BlockCardView: View {
             .popover(isPresented: $showBranchComposer, arrowEdge: .trailing) {
                 QuickBranchComposer(parent: block) { showBranchComposer = false }
                     .environmentObject(controller)
+                    .environmentObject(session)
+                    .environmentObject(controller.agents)
             }
         }
     }
 
     @ViewBuilder private var contextMenu: some View {
-        Button("Open Page") { controller.enterPage(block.id) }
-        Button("Branch Follow-Up…") { showBranchComposer = true }.disabled(block.status.isActive)
-        Divider()
-        Menu("Card Color") {
-            ForEach(CardColor.allCases.filter { $0 != .default }) { c in
-                Button { controller.setCardColor(block.id, color: c) } label: {
-                    if c == block.cardColor { Label(c.label, systemImage: "checkmark") } else { Text(c.label) }
-                }
-            }
-            Divider()
-            Button("Apply to Branch") { controller.setCardColor(block.id, color: block.cardColor, includeDescendants: true) }
-                .disabled(block.cardColor == .default)
-            Button("Reset Color") { controller.setCardColor(block.id, color: .default) }
-                .disabled(block.cardColor == .default)
+        Button { session.enterPage(block.id) } label: { Label("Open Full Page", systemImage: "arrow.up.left.and.arrow.down.right") }
+        Button { showBranchComposer = true } label: { Label("Branch Follow-Up…", systemImage: "arrow.triangle.branch") }
+            .disabled(block.status.isActive)
+        Button { session.select(block.id); showColorPopover = true } label: { Label("Appearance & Color…", systemImage: "paintpalette") }
+        if block.customWidth != nil || block.customHeight != nil {
+            Button { session.resetBlockSize(block.id) } label: { Label("Reset Card Size", systemImage: "arrow.down.right.and.arrow.up.left") }
         }
-        Button("Reset Card Width") { controller.resetBlockWidth(block.id) }.disabled(block.customWidth == nil)
         Divider()
         Button("Copy Prompt") { copy(block.promptText) }
         Button("Copy Response") { copy(block.responseMarkdown) }.disabled(block.responseMarkdown.isEmpty)
+        Button("Fork Branch to New Canvas") { session.forkSubtreeToNewCanvas(block.id) }
         if block.status.isActive {
             Divider()
-            Button("Stop") { controller.stopBlock(block.id) }
+            Button("Stop") { session.stopBlock(block.id) }
         }
         Divider()
-        Button("Delete Block & Descendants", role: .destructive) { controller.deleteBlock(block.id) }
+        Button("Delete Block & Descendants", role: .destructive) { session.deleteBlock(block.id) }
     }
 
     private var dragGesture: some Gesture {
@@ -221,21 +326,45 @@ struct BlockCardView: View {
             .onChanged { value in
                 if dragOrigin == nil {
                     dragOrigin = block.position
-                    controller.select(block.id)
+                    let isGroup = session.selectedBlockIds.contains(block.id) && session.selectedBlockIds.count >= 2
+                    let label = isGroup ? "Move \(session.selectedBlockIds.count) Cards" : "Move Card"
+                    dragUndoSnapshot = controller.captureSnapshot(in: session.activeCanvasId, label: label)
+                    if isGroup, let doc = session.activeCanvas {
+                        groupDragOrigins = Dictionary(uniqueKeysWithValues: doc.blocks.compactMap {
+                            session.selectedBlockIds.contains($0.id) ? ($0.id, $0.position) : nil
+                        })
+                    } else {
+                        groupDragOrigins = [block.id: block.position]
+                        session.select(block.id)
+                    }
+                    onInteractChange(block.id)
                 }
-                guard let o = dragOrigin else { return }
-                let s = max(scale, 0.01)
-                controller.moveBlock(block.id, to: CanvasPoint(x: o.x + value.translation.width / s,
-                                                               y: o.y + value.translation.height / s))
+                guard let cid = session.activeCanvasId else { return }
+                let s = max(interactionScale(), 0.01)
+                let delta = CGSize(width: value.translation.width / s, height: value.translation.height / s)
+                if groupDragOrigins.count > 1 {
+                    controller.moveBlocks(in: cid, origins: groupDragOrigins, deltaWorld: delta)
+                } else if let o = dragOrigin {
+                    session.moveBlock(block.id, to: CanvasPoint(x: o.x + Double(delta.width), y: o.y + Double(delta.height)))
+                }
             }
-            .onEnded { _ in dragOrigin = nil }
+            .onEnded { value in
+                if let snap = dragUndoSnapshot,
+                   abs(value.translation.width) > 1 || abs(value.translation.height) > 1 {
+                    controller.pushUndoSnapshot(snap, in: session.activeCanvasId)
+                }
+                dragUndoSnapshot = nil
+                dragOrigin = nil
+                groupDragOrigins = [:]
+                onInteractChange(nil)
+                if let cid = session.activeCanvasId { controller.scheduleSave(cid) }
+            }
     }
 
     // MARK: Surface & resize
 
     private var cardSurface: some View {
-        let shape = RoundedRectangle(cornerRadius: Theme.cardRadius, style: .continuous)
-        return ZStack(alignment: .top) {
+        ZStack(alignment: .top) {
             shape.fill(Theme.cardBackground)
             if let tint {
                 shape.fill(tint.fill)
@@ -243,69 +372,138 @@ struct BlockCardView: View {
             }
         }
         .clipShape(shape)
-        .shadow(color: .black.opacity(isSelected ? 0.24 : 0.10), radius: isSelected ? 14 : 6, y: isSelected ? 6 : 2)
+        .background(CardShadowView(cornerRadius: Theme.cardRadius, isSelected: isSelected))
     }
 
-    /// Thin hit strip centered on a vertical border: hover shows a resize cursor + handle pill,
-    /// drag resizes (high priority over the card-move drag), double-click resets the width.
-    private func resizeEdge(left: Bool) -> some View {
-        let s = max(scale, 0.2)
-        let active = hoveredEdge == left || resizeOrigin?.left == left
-        let strip = Color.clear
-            .frame(width: 10 / s)
-            .frame(maxHeight: .infinity)
-            .contentShape(Rectangle())
-            .overlay {
-                Capsule()
-                    .fill(tint?.accent ?? Theme.accent)
-                    .frame(width: 2.5 / s, height: 36)
-                    .opacity(active ? 0.9 : 0)
-                    .animation(.easeOut(duration: 0.12), value: active)
+    /// 4 edge strips (10pt) + 4 corner squares (16pt, on top so corners win).
+    private var resizeHandles: some View {
+        let half: CGFloat = 5
+        let cHalf: CGFloat = 8
+        let accent = tint?.accent ?? Theme.accent
+        return ZStack {
+            handle(.left).frame(maxHeight: .infinity).padding(.vertical, 16)
+                .frame(maxWidth: .infinity, alignment: .leading).offset(x: -half)
+            handle(.right).frame(maxHeight: .infinity).padding(.vertical, 16)
+                .frame(maxWidth: .infinity, alignment: .trailing).offset(x: half)
+            handle(.top).frame(maxWidth: .infinity).padding(.horizontal, 16)
+                .frame(maxHeight: .infinity, alignment: .top).offset(y: -half)
+            handle(.bottom).frame(maxWidth: .infinity).padding(.horizontal, 16)
+                .frame(maxHeight: .infinity, alignment: .bottom).offset(y: half)
+            handle(.topLeft).frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading).offset(x: -cHalf, y: -cHalf)
+            handle(.topRight).frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topTrailing).offset(x: cHalf, y: -cHalf)
+            handle(.bottomLeft).frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottomLeading).offset(x: -cHalf, y: cHalf)
+            handle(.bottomRight).frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottomTrailing).offset(x: cHalf, y: cHalf)
+            if hovering || isSelected || activeEdge != nil {
+                CornerGrip(color: accent)
+                    .frame(width: 10, height: 10)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottomTrailing)
+                    .padding(5)
                     .allowsHitTesting(false)
             }
-            .onContinuousHover { phase in
-                switch phase {
-                case .active:
-                    if hoveredEdge != left { hoveredEdge = left }
-                    NSCursor.resizeLeftRight.set()
-                case .ended:
-                    if hoveredEdge == left { hoveredEdge = nil }
-                    if resizeOrigin == nil { NSCursor.arrow.set() }
-                }
+        }
+    }
+
+    private func handle(_ edges: ResizeEdge) -> some View {
+        CardResizeHandle(edges: edges, accent: tint?.accent ?? Theme.accent,
+                         hovered: $hoveredEdge, active: $activeEdge,
+                         onBegin: {
+                             let h = TreeLayoutEngine.height(for: block, heights: currentHeights())
+                             resizeOrigin = (block.position, CGSize(width: cardWidth, height: h))
+                             resizeUndoSnapshot = controller.captureSnapshot(in: session.activeCanvasId, label: "Resize Card")
+                             onInteractChange(block.id)
+                             session.select(block.id)
+                         },
+                         onChange: { t in
+                             guard let o = resizeOrigin else { return }
+                             let r = TreeLayoutEngine.resized2D(origin: o.position, originSize: o.size, delta: t,
+                                                                scale: interactionScale(), edges: edges)
+                             let movesOrigin = edges.contains(.left) || edges.contains(.top)
+                             session.resizeBlock(block.id, width: Double(r.size.width), height: Double(r.size.height),
+                                                 position: movesOrigin ? r.origin : nil,
+                                                 updateWidth: edges.isHorizontal, updateHeight: edges.isVertical)
+                         },
+                         onEnd: {
+                             if let snap = resizeUndoSnapshot, let cid = session.activeCanvasId,
+                                controller.documents[cid]?.blocks != snap.blocks {
+                                 controller.pushUndoSnapshot(snap, in: cid)
+                             }
+                             resizeUndoSnapshot = nil
+                             resizeOrigin = nil
+                             onInteractChange(nil)
+                             if let cid = session.activeCanvasId { controller.scheduleSave(cid) }
+                         },
+                         onReset: {
+                             session.resetBlockSize(block.id, resetWidth: edges.isHorizontal, resetHeight: edges.isVertical,
+                                                    anchorRight: edges.contains(.left), anchorBottom: edges.contains(.top))
+                         })
+    }
+
+    // MARK: Aesthetic arrow ports
+
+    @ViewBuilder private var connectorPorts: some View {
+        if (hovering || isSelected) && hoveredEdge == nil && activeEdge == nil {
+            let accent = tint?.accent ?? Theme.accent
+            ZStack {
+                portDot(.top, accent: accent)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+                    .offset(y: -4)
+                portDot(.bottom, accent: accent)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottom)
+                    .offset(y: 4)
+                portDot(.left, accent: accent)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
+                    .offset(x: -4)
+                // Offset trailing port above the center "+" branch button so they never collide.
+                portDot(.right, accent: accent)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .trailing)
+                    .offset(x: 4, y: -32)
             }
+        }
+    }
+
+    private func portDot(_ anchor: ConnectorAnchor, accent: Color) -> some View {
+        Circle()
+            .fill(Theme.cardBackground)
+            .overlay(Circle().strokeBorder(accent.opacity(0.85), lineWidth: 1.5))
+            .frame(width: 9, height: 9)
+            .contentShape(Circle().inset(by: -5))
+            .help("Drag to draw a visual arrow to another card")
             .highPriorityGesture(
-                DragGesture(minimumDistance: 1, coordinateSpace: .global)
+                DragGesture(minimumDistance: 2, coordinateSpace: .named("canvas-world"))
                     .onChanged { value in
-                        if resizeOrigin == nil {
-                            resizeOrigin = (block.position.x, cardWidth, left)
-                            controller.select(block.id)
-                        }
-                        guard let o = resizeOrigin else { return }
-                        NSCursor.resizeLeftRight.set()
-                        let r = TreeLayoutEngine.resized(originX: o.x, originWidth: o.width, deltaX: value.translation.width,
-                                                         scale: scale, leftEdge: o.left)
-                        controller.resizeBlock(block.id, width: Double(r.width), positionX: o.left ? r.x : nil)
+                        let pt = value.location
+                        let target = findTargetCard(at: pt)
+                        session.draftConnector = DraftConnector(
+                            fromBlockId: block.id,
+                            fromAnchor: anchor,
+                            currentWorldPoint: pt,
+                            hoveredTargetBlockId: target
+                        )
                     }
-                    .onEnded { _ in
-                        resizeOrigin = nil
-                        if hoveredEdge == nil { NSCursor.arrow.set() }
+                    .onEnded { value in
+                        let pt = value.location
+                        let target = findTargetCard(at: pt)
+                        if let target, target != block.id {
+                            _ = session.addConnector(from: block.id, to: target, fromAnchor: anchor, toAnchor: .auto)
+                        } else {
+                            session.draftConnector = nil
+                        }
                     }
             )
-            .onTapGesture(count: 2) { controller.resetBlockWidth(block.id, anchorRight: left) }
-            .help("Drag to resize · double-click to reset width")
-        // Keep the rounded corners free (they belong to the card's move/tap gestures).
-        return VStack(spacing: 0) {
-            Color.clear.frame(height: Theme.cardRadius)
-            strip
-            Color.clear.frame(height: Theme.cardRadius)
-        }
-        .frame(width: 10 / s)
-        .offset(x: left ? -5 / s : 5 / s)
+    }
+
+    private func findTargetCard(at worldPoint: CGPoint) -> UUID? {
+        guard let blocks = session.activeCanvas?.blocks else { return nil }
+        let heights = currentHeights()
+        return blocks.last {
+            $0.id != block.id && TreeLayoutEngine.rect($0, heights: heights).insetBy(dx: -12, dy: -12).contains(worldPoint)
+        }?.id
     }
 
     // MARK: Derived
 
     private var borderColor: Color {
+        if isConnectTarget { return Theme.accent }
         if isSelected { return tint?.borderSelected ?? Theme.cardBorderSelected }
         if block.status == .awaitingPermission { return Theme.warning.opacity(0.7) }
         if block.status == .error { return Theme.danger.opacity(0.55) }
@@ -329,17 +527,34 @@ struct BlockCardView: View {
     }
 }
 
+/// Three-dot diagonal grip in the bottom-right corner (2D resize affordance).
+struct CornerGrip: View {
+    let color: Color
+    var body: some View {
+        Canvas { ctx, size in
+            let r: CGFloat = 1.3
+            for (x, y) in [(size.width - 2, size.height - 2), (size.width - 6, size.height - 2), (size.width - 2, size.height - 6)] {
+                ctx.fill(Path(ellipseIn: CGRect(x: x - r, y: y - r, width: r * 2, height: r * 2)), with: .color(color.opacity(0.75)))
+            }
+        }
+    }
+}
+
 struct StatusIndicator: View {
     let status: BlockStatus
+    var isOccluded: Bool = false
     @State private var pulse = false
 
     var body: some View {
         switch status {
         case .streaming:
             Circle().fill(Theme.accent).frame(width: 8, height: 8)
-                .opacity(pulse ? 0.35 : 1)
-                .animation(.easeInOut(duration: 0.8).repeatForever(autoreverses: true), value: pulse)
-                .onAppear { pulse = true }
+                .opacity(isOccluded ? 1 : (pulse ? 0.35 : 1))
+                .animation(isOccluded ? nil : .easeInOut(duration: 0.8).repeatForever(autoreverses: true), value: pulse)
+                .onAppear { if !isOccluded { pulse = true } }
+                .onChange(of: isOccluded) { _, occluded in
+                    pulse = !occluded
+                }
                 .help("Streaming")
         case .awaitingPermission:
             Image(systemName: "exclamationmark.shield.fill").font(.system(size: 12)).foregroundStyle(Theme.warning)
@@ -359,6 +574,7 @@ struct StatusIndicator: View {
 /// Popover composer for the card's “+ Branch” action.
 struct QuickBranchComposer: View {
     @EnvironmentObject var controller: WorkspaceController
+    @EnvironmentObject var session: WindowSession
     let parent: BlockNode
     var onDone: () -> Void
 
@@ -372,13 +588,118 @@ struct QuickBranchComposer: View {
                                actionTitle: "Branch", actionIcon: "arrow.triangle.branch",
                                initialAgent: parent.agent, compact: true,
                                onSubmit: { text, agent, model, effort in
-                                   if let id = controller.submitPrompt(text, parentId: parent.id, agent: agent, model: model, effort: effort) {
-                                       controller.centerOn(id, animated: true)
+                                   if let id = session.submitPrompt(text, parentId: parent.id, agent: agent, model: model, effort: effort) {
+                                       session.centerOn(id, animated: true)
                                    }
                                    onDone()
                                }, onStop: {})
         }
         .padding(12)
         .frame(width: 460)
+    }
+}
+
+// MARK: - Live per-block stream subscriber & compact revision / stall controls
+
+struct LiveStreamingCardBody: View {
+    @ObservedObject var buffer: StreamingBlockBuffer
+    let block: BlockNode
+    let workspace: String?
+    let onRestart: () -> Void
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            if !buffer.thinkingText.isEmpty && buffer.responseMarkdown.isEmpty {
+                HStack(spacing: 6) {
+                    Image(systemName: "brain").font(.system(size: 11))
+                    Text("Thinking (\(buffer.thinkingText.count) chars)…")
+                        .font(.system(size: 11.5, weight: .medium))
+                }
+                .foregroundStyle(Theme.textTertiary)
+            }
+            if !buffer.responseMarkdown.isEmpty {
+                MarkdownContentView(markdown: buffer.responseMarkdown, bodySize: 13, selectable: false,
+                                    workspace: workspace)
+                    .equatable()
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            } else {
+                Text(block.status == .awaitingPermission
+                     ? "Waiting for your permission…"
+                     : (buffer.thinkingText.isEmpty ? "Waiting for \(block.agent.displayName)…" : ""))
+                    .font(.system(size: 12.5))
+                    .foregroundStyle(Theme.textTertiary)
+                    .lineSpacing(1.5)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .frame(maxWidth: .infinity, alignment: .topLeading)
+            }
+            if buffer.isStalled {
+                StallWarningBanner(seconds: buffer.stalledSeconds, onRestart: onRestart)
+            }
+        }
+    }
+}
+
+struct RevisionSwitcherPill: View {
+    let current: Int
+    let total: Int
+    var disabled: Bool = false
+    let onStep: (Int) -> Void
+
+    var body: some View {
+        HStack(spacing: 3) {
+            Button { onStep(-1) } label: {
+                Image(systemName: "chevron.left")
+                    .font(.system(size: 8.5, weight: .bold))
+                    .frame(width: 14, height: 16)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .disabled(disabled || current <= 1)
+
+            Text("\(current)/\(total)")
+                .font(.system(size: 10, weight: .semibold).monospacedDigit())
+                .foregroundStyle(Theme.textSecondary)
+
+            Button { onStep(1) } label: {
+                Image(systemName: "chevron.right")
+                    .font(.system(size: 8.5, weight: .bold))
+                    .frame(width: 14, height: 16)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .disabled(disabled || current >= total)
+        }
+        .foregroundStyle(Theme.textTertiary)
+        .padding(.horizontal, 5).padding(.vertical, 1.5)
+        .background(Capsule().fill(Theme.subtleFill))
+        .help("Switch response revision (< \(current) / \(total) >)")
+    }
+}
+
+struct StallWarningBanner: View {
+    let seconds: Int
+    let onRestart: () -> Void
+
+    var body: some View {
+        HStack(spacing: 6) {
+            Image(systemName: "exclamationmark.triangle.fill")
+                .font(.system(size: 10.5))
+                .foregroundStyle(Theme.warning)
+            Text("No activity for \(seconds)s")
+                .font(.system(size: 11, weight: .medium))
+                .foregroundStyle(Theme.textSecondary)
+            Spacer(minLength: 4)
+            Button(action: onRestart) {
+                Label("Restart & Retry", systemImage: "arrow.clockwise")
+                    .font(.system(size: 10.5, weight: .semibold))
+                    .padding(.horizontal, 7).padding(.vertical, 2.5)
+                    .background(Capsule().fill(Theme.warning.opacity(0.18)))
+                    .foregroundStyle(Theme.warning)
+            }
+            .buttonStyle(.plain)
+        }
+        .padding(.horizontal, 8).padding(.vertical, 5)
+        .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(Theme.warningFill))
+        .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).strokeBorder(Theme.warning.opacity(0.45)))
     }
 }

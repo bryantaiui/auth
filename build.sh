@@ -32,6 +32,9 @@ echo "==> Assembling $APP"
 rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 cp "$BIN_DIR/Auth" "$APP/Contents/MacOS/Auth"
+if [ -f "Assets/auth-logo.jpg" ]; then
+  cp "Assets/auth-logo.jpg" "$APP/Contents/Resources/auth-logo.jpg"
+fi
 printf 'APPL????' > "$APP/Contents/PkgInfo"
 
 echo "==> Generating AppIcon.icns"

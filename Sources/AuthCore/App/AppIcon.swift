@@ -1,7 +1,26 @@
 import AppKit
 
-/// Programmatic vector app icon: a branching-canvas glyph on a dark squircle.
+/// Programmatic vector & asset app icon: folded crimson-ribbon "A" on a crisp white squircle.
 public enum AppIcon {
+    static func logoAssetURL() -> URL? {
+        if let url = Bundle.main.url(forResource: "auth-logo", withExtension: "jpg") {
+            return url
+        }
+        let cwdURL = URL(fileURLWithPath: FileManager.default.currentDirectoryPath)
+            .appendingPathComponent("Assets/auth-logo.jpg")
+        if FileManager.default.fileExists(atPath: cwdURL.path) {
+            return cwdURL
+        }
+        return nil
+    }
+
+    static func loadLogoCGImage() -> CGImage? {
+        guard let url = logoAssetURL(),
+              let data = try? Data(contentsOf: url),
+              let rep = NSBitmapImageRep(data: data) else { return nil }
+        return rep.cgImage
+    }
+
     /// Draws the icon into a CGContext of `size × size` pixels.
     static func draw(in ctx: CGContext, size: CGFloat) {
         let s = size
@@ -17,92 +36,83 @@ public enum AppIcon {
         // Drop shadow
         ctx.saveGState()
         ctx.setShadow(offset: CGSize(width: 0, height: -s * 0.012), blur: s * 0.03,
-                      color: CGColor(gray: 0, alpha: 0.35))
+                      color: CGColor(gray: 0, alpha: 0.30))
         ctx.addPath(squircle)
-        ctx.setFillColor(CGColor(srgbRed: 0.08, green: 0.085, blue: 0.10, alpha: 1))
+        ctx.setFillColor(CGColor(srgbRed: 0.96, green: 0.96, blue: 0.97, alpha: 1))
         ctx.fillPath()
         ctx.restoreGState()
 
-        // Background gradient
+        // Clipped squircle body
         ctx.saveGState()
         ctx.addPath(squircle)
         ctx.clip()
+
+        if let cgImage = loadLogoCGImage() {
+            // Trim the source JPEG's dark outer frame & rounded corners cleanly inside the squircle.
+            let cropRect = body.insetBy(dx: -body.width * 0.048, dy: -body.height * 0.048)
+            ctx.interpolationQuality = .high
+            ctx.draw(cgImage, in: cropRect)
+        } else {
+            drawFallbackRibbonLogo(in: ctx, body: body, size: s)
+        }
+
+        // Subtle inner highlight
+        ctx.addPath(squircle)
+        ctx.setStrokeColor(CGColor(gray: 0, alpha: 0.08))
+        ctx.setLineWidth(max(1, s * 0.004))
+        ctx.strokePath()
+        ctx.restoreGState()
+        ctx.restoreGState()
+    }
+
+    private static func drawFallbackRibbonLogo(in ctx: CGContext, body: CGRect, size s: CGFloat) {
         let space = CGColorSpace(name: CGColorSpace.sRGB)!
         let bg = CGGradient(colorsSpace: space, colors: [
-            CGColor(srgbRed: 0.16, green: 0.17, blue: 0.22, alpha: 1),
-            CGColor(srgbRed: 0.075, green: 0.08, blue: 0.10, alpha: 1),
+            CGColor(srgbRed: 0.98, green: 0.98, blue: 0.99, alpha: 1),
+            CGColor(srgbRed: 0.92, green: 0.92, blue: 0.94, alpha: 1),
         ] as CFArray, locations: [0, 1])!
         ctx.drawLinearGradient(bg, start: CGPoint(x: body.midX, y: body.maxY),
                                end: CGPoint(x: body.midX, y: body.minY), options: [])
 
-        // Subtle dot grid
-        let step = body.width / 12
-        ctx.setFillColor(CGColor(gray: 1, alpha: 0.07))
-        var gy = body.minY + step / 2
-        while gy < body.maxY {
-            var gx = body.minX + step / 2
-            while gx < body.maxX {
-                let r = max(0.6, s * 0.0045)
-                ctx.fillEllipse(in: CGRect(x: gx - r, y: gy - r, width: r * 2, height: r * 2))
-                gx += step
-            }
-            gy += step
+        // Folded crimson ribbon "A" silhouette.
+        let crimson = CGColor(srgbRed: 0.85, green: 0.14, blue: 0.14, alpha: 1)
+        let darkCrimson = CGColor(srgbRed: 0.64, green: 0.09, blue: 0.09, alpha: 1)
+
+        func pt(_ nx: CGFloat, _ ny: CGFloat) -> CGPoint {
+            CGPoint(x: body.minX + body.width * nx, y: body.minY + body.height * ny)
         }
-
-        // Branch glyph: one root card → three child cards with Bézier connectors.
-        let indigo = CGColor(srgbRed: 0.55, green: 0.61, blue: 1.0, alpha: 1)
-        let amber = CGColor(srgbRed: 0.88, green: 0.58, blue: 0.42, alpha: 1)
-        let cardFill = CGColor(srgbRed: 0.93, green: 0.94, blue: 0.97, alpha: 1)
-
-        let cw = body.width * 0.24, ch = body.width * 0.15
-        let root = CGRect(x: body.minX + body.width * 0.12, y: body.midY - ch / 2, width: cw, height: ch)
-        let childX = body.minX + body.width * 0.64
-        let children = [
-            CGRect(x: childX, y: body.midY + body.width * 0.20 - ch / 2, width: cw, height: ch),
-            CGRect(x: childX, y: body.midY - ch / 2, width: cw, height: ch),
-            CGRect(x: childX, y: body.midY - body.width * 0.20 - ch / 2, width: cw, height: ch),
-        ]
 
         ctx.setLineCap(.round)
-        ctx.setLineWidth(max(1, s * 0.014))
-        for (i, c) in children.enumerated() {
-            let start = CGPoint(x: root.maxX, y: root.midY)
-            let end = CGPoint(x: c.minX, y: c.midY)
-            let dx = (end.x - start.x) * 0.5
-            ctx.setStrokeColor(i == 1 ? indigo : CGColor(gray: 1, alpha: 0.35))
-            ctx.move(to: start)
-            ctx.addCurve(to: end, control1: CGPoint(x: start.x + dx, y: start.y),
-                         control2: CGPoint(x: end.x - dx, y: end.y))
-            ctx.strokePath()
-        }
+        ctx.setLineJoin(.round)
+        let ribbonWidth = body.width * 0.13
 
-        func card(_ r: CGRect, accent: CGColor, alpha: CGFloat) {
-            let path = CGPath(roundedRect: r, cornerWidth: r.height * 0.22, cornerHeight: r.height * 0.22, transform: nil)
-            ctx.addPath(path)
-            ctx.setFillColor(cardFill.copy(alpha: alpha)!)
-            ctx.fillPath()
-            // accent dot + text lines
-            let d = r.height * 0.22
-            ctx.setFillColor(accent)
-            ctx.fillEllipse(in: CGRect(x: r.minX + r.height * 0.18, y: r.maxY - r.height * 0.18 - d, width: d, height: d))
-            ctx.setFillColor(CGColor(gray: 0.35, alpha: alpha))
-            let lh = max(0.8, r.height * 0.09)
-            for (j, w) in [0.62, 0.78].enumerated() {
-                let ly = r.minY + r.height * (0.26 + CGFloat(j) * 0.2)
-                ctx.fill(CGRect(x: r.minX + r.height * 0.18, y: ly, width: r.width * CGFloat(w) - r.height * 0.18, height: lh))
-            }
-        }
-        card(root, accent: indigo, alpha: 1)
-        card(children[0], accent: amber, alpha: 0.72)
-        card(children[1], accent: indigo, alpha: 1)
-        card(children[2], accent: amber, alpha: 0.72)
-
-        // Inner highlight
-        ctx.addPath(squircle)
-        ctx.setStrokeColor(CGColor(gray: 1, alpha: 0.10))
-        ctx.setLineWidth(max(1, s * 0.004))
+        // Main A legs
+        let legs = CGMutablePath()
+        legs.move(to: pt(0.22, 0.22))
+        legs.addLine(to: pt(0.45, 0.80))
+        legs.addQuadCurve(to: pt(0.55, 0.80), control: pt(0.50, 0.84))
+        legs.addLine(to: pt(0.78, 0.22))
+        ctx.saveGState()
+        ctx.setShadow(offset: CGSize(width: 0, height: -s * 0.01), blur: s * 0.02, color: CGColor(gray: 0, alpha: 0.22))
+        ctx.setStrokeColor(crimson)
+        ctx.setLineWidth(ribbonWidth)
+        ctx.addPath(legs)
         ctx.strokePath()
         ctx.restoreGState()
+
+        // Crossed loop ribbon
+        let loop = CGMutablePath()
+        loop.move(to: pt(0.20, 0.24))
+        loop.addCurve(to: pt(0.84, 0.44), control1: pt(0.36, 0.20), control2: pt(0.74, 0.30))
+        loop.addCurve(to: pt(0.50, 0.56), control1: pt(0.90, 0.54), control2: pt(0.68, 0.60))
+        loop.addCurve(to: pt(0.16, 0.44), control1: pt(0.32, 0.52), control2: pt(0.10, 0.54))
+        loop.addCurve(to: pt(0.80, 0.24), control1: pt(0.24, 0.30), control2: pt(0.64, 0.20))
+
+        ctx.saveGState()
+        ctx.setStrokeColor(darkCrimson)
+        ctx.setLineWidth(ribbonWidth * 0.92)
+        ctx.addPath(loop)
+        ctx.strokePath()
         ctx.restoreGState()
     }
 

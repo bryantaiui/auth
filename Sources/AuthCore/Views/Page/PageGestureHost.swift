@@ -70,8 +70,7 @@ struct PageGestureHost: NSViewRepresentable {
                 case .none: break
                 }
                 return true
-            },
-            pointer: nil
+            }
         )
     }
 }
