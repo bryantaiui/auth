@@ -1,4 +1,6 @@
+import AppKit
 import Foundation
+import SwiftUI
 
 /// `Auth --self-test v5`: V5 verification gates covering live quota & Claude JSONL parsers,
 /// `interaction_` question guard & fail-closed path checks, FailureClassifier, ToolCall 16 KB cap,
@@ -16,6 +18,8 @@ extension SelfTestRunner {
         v5ComposerPowerUps(t)
         v5ProjectKnowledgeAndContext(t)
         v5BackwardCompatibility(t)
+        v5CanvasNavigationAndSharpness(t)
+        v5PerformanceAndMemoryHygiene(t)
     }
 
     private static func onMainSync<T>(_ body: @MainActor () -> T) -> T {
@@ -464,5 +468,121 @@ extension SelfTestRunner {
         let decodedCanvas = try? CanvasStore.makeDecoder().decode(CanvasDocument.self, from: Data(legacyCanvasJSON.utf8))
         t.check(decodedCanvas != nil && decodedCanvas?.enabledKnowledgeIds == [],
                 "decodes legacy CanvasDocument JSON missing enabledKnowledgeIds")
+    }
+
+    // MARK: 10 — Canvas Pan Unlock & Crisp Zoom Rasterization
+
+    static func v5CanvasNavigationAndSharpness(_ t: Context) {
+        t.begin("V5 · Canvas pan unlock & crisp zoomed rasterization")
+
+        // targetContentsScale quantization + 8192px texture clamp
+        onMainSync {
+            let s08 = HitClippedHostingView<EmptyView>.targetContentsScale(effectiveScale: 0.8, backingScale: 2.0, maxLayerDimension: 500)
+            let s10 = HitClippedHostingView<EmptyView>.targetContentsScale(effectiveScale: 1.0, backingScale: 2.0, maxLayerDimension: 500)
+            let s13 = HitClippedHostingView<EmptyView>.targetContentsScale(effectiveScale: 1.3, backingScale: 2.0, maxLayerDimension: 500)
+            let s20 = HitClippedHostingView<EmptyView>.targetContentsScale(effectiveScale: 2.0, backingScale: 2.0, maxLayerDimension: 500)
+            let s30 = HitClippedHostingView<EmptyView>.targetContentsScale(effectiveScale: 3.0, backingScale: 2.0, maxLayerDimension: 500)
+            let sHuge = HitClippedHostingView<EmptyView>.targetContentsScale(effectiveScale: 3.0, backingScale: 2.0, maxLayerDimension: 3000)
+            let sAreaCap = HitClippedHostingView<EmptyView>.targetContentsScale(effectiveScale: 2.0, backingScale: 2.0, maxLayerDimension: 500, layerArea: 1_500_000)
+
+            t.check(abs(s08 - 2.0) < 0.001, "0.8× zoom keeps native backingScale 2.0")
+            t.check(abs(s10 - 2.0) < 0.001, "1.0× zoom keeps native backingScale 2.0")
+            t.check(abs(s13 - 3.0) < 0.001, "1.3× zoom quantizes to 1.5× -> contentsScale 3.0")
+            t.check(abs(s20 - 4.0) < 0.001, "2.0× zoom sharpens to contentsScale 4.0")
+            t.check(abs(s30 - 4.0) < 0.001, "3.0× zoom caps at contentsScale 4.0")
+            t.check(abs(sHuge - 2.0) < 0.001, "large 3000pt layer clamps safely within 8192px Metal texture limit (\(sHuge))")
+            t.check(abs(sAreaCap - 2.0) < 0.001, "large 1.5M pt^2 layer area caps safely at <= 4M px VRAM budget (\(sAreaCap))")
+        }
+
+        // MarkdownContentView allowHorizontalScroll participates in Equatable
+        let mvScroll = MarkdownContentView(markdown: "```swift\nlet a = 1\n```", allowHorizontalScroll: true)
+        let mvNoScroll = MarkdownContentView(markdown: "```swift\nlet a = 1\n```", allowHorizontalScroll: false)
+        t.check(mvScroll != mvNoScroll, "MarkdownContentView Equatable distinguishes allowHorizontalScroll")
+
+        // MathTypesetter 3× backing pixel density
+        let box = MathTypesetter.render(tex: "x^2 + y^2 = r^2", fontSize: 16, display: true, isDark: true)
+        let rep = box.image.representations.first as? NSBitmapImageRep
+        let expectedPxW = Int(box.size.width * 3.0)
+        t.check(rep != nil && rep?.pixelsWide == expectedPxW,
+                "MathTypesetter renders at 3× pixel density (\(rep?.pixelsWide ?? 0)px for \(box.size.width)pt)")
+    }
+
+    // MARK: 11 — Wave 4 Performance & Memory Hygiene
+
+    static func v5PerformanceAndMemoryHygiene(_ t: Context) {
+        t.begin("V5 · Performance caches, FNV determinism & memory bounds")
+
+        // 1. PlanExtractor cache hit parity
+        let planBid = UUID()
+        let stamp = Date()
+        let planMD = "1. Inspect code\n2. Optimize bottleneck\n"
+        let p1 = PlanExtractor.cachedSteps(for: planBid, updatedAt: stamp, markdown: planMD)
+        let p2 = PlanExtractor.cachedSteps(for: planBid, updatedAt: stamp, markdown: planMD)
+        t.check(p1.count == 2 && p1 == p2, "PlanExtractor.cachedSteps caches identical plans cleanly")
+
+        // 2. MarkdownRenderCache compact keys distinguish equal-length distinct strings + clearAll works
+        let a1 = MarkdownRenderCache.shared.inlineAttributed("aaaa", size: 13, workspace: nil)
+        let a2 = MarkdownRenderCache.shared.inlineAttributed("bbbb", size: 13, workspace: nil)
+        t.check(String(a1.characters) == "aaaa" && String(a2.characters) == "bbbb" && a1 != a2,
+                "MarkdownRenderCache 128-bit compact keys never collide on distinct equal-length strings")
+        MarkdownRenderCache.shared.clearAll()
+        let a1After = MarkdownRenderCache.shared.inlineAttributed("aaaa", size: 13, workspace: nil)
+        t.check(String(a1After.characters) == "aaaa", "MarkdownRenderCache.clearAll() cleanly rebuilds entries")
+
+        // 3. WorkspaceFileIndex.cachedPaths non-blocking sorted list
+        let idxDir = t.tempDirectory("ws-idx-cached")
+        defer { try? FileManager.default.removeItem(at: idxDir) }
+        let sampleSwift = idxDir.appendingPathComponent("Sample.swift")
+        try? "struct Sample {}".write(to: sampleSwift, atomically: true, encoding: .utf8)
+        _ = WorkspaceFileIndex.shared.indexSync(for: idxDir.path)
+        let paths = WorkspaceFileIndex.shared.cachedPaths(for: idxDir.path)
+        t.check(paths.contains(where: { $0.hasSuffix("/Sample.swift") }),
+                "WorkspaceFileIndex.cachedPaths returns indexed files immediately")
+
+        // 4. JSONSerialization-backed JSONValue.parse Bool vs Int vs Double vs Null parity
+        let jsonSample = Data(#"{"t":true,"f":false,"one":1,"zero":0,"half":1.5,"n":null,"nested":[true,2]}"#.utf8)
+        let parsed = JSONValue.parse(jsonSample)
+        t.check(parsed?["t"] == .bool(true) && parsed?["f"] == .bool(false), "JSONValue.parse preserves Bool true/false")
+        t.check(parsed?["one"] == .int(1) && parsed?["zero"] == .int(0), "JSONValue.parse distinguishes Int 1/0 from Bool")
+        t.check(parsed?["half"] == .double(1.5) && parsed?["n"] == .null, "JSONValue.parse preserves Double and Null")
+        t.check(parsed?["nested"]?[0] == .bool(true) && parsed?["nested"]?[1] == .int(2), "JSONValue.parse preserves array element types")
+
+        // 5. Undo depth preserved at 50 + Deterministic FNV hashes
+        let undoDepth = onMainSync { CanvasUndoStack.maxDepth }
+        t.check(undoDepth == 50, "CanvasUndoStack.maxDepth remains 50")
+        var node = BlockNode(position: .zero, agent: .claude, promptText: "Prefer clean helper functions in Swift")
+        node.responseMarkdown = "Sure!"
+        node.status = .completed
+        let fp1 = CanvasContextBuilder.blockFingerprint(node)
+        let fp2 = CanvasContextBuilder.blockFingerprint(node)
+        t.check(fp1 == fp2 && !fp1.isEmpty, "CanvasContextBuilder.blockFingerprint is deterministic")
+        let l1 = ProjectKnowledgeEngine.extractLessons(from: [node])
+        let l2 = ProjectKnowledgeEngine.extractLessons(from: [node])
+        t.check(l1.count == 1 && l1.first?.id == l2.first?.id, "ProjectKnowledgeEngine lesson IDs are deterministic")
+
+        // 6. Diff truncation cap at 128 KB + CommandPaletteModel.close() memory cleanup
+        onMainSync {
+            let bigStr = String(repeating: "a", count: 140 * 1024)
+            var rec = ToolCallRecord(id: "t1", title: "edit", kind: "edit", status: "completed")
+            let diffUpdate = JSONValue.object([
+                "content": .array([
+                    .object(["type": "diff", "path": "big.txt", "oldText": "a", "newText": .string(bigStr)])
+                ])
+            ])
+            WorkspaceController.merge(into: &rec, from: diffUpdate)
+            t.check((rec.diffs.first?.newText.contains("truncated at 128 KB") ?? false),
+                    "WorkspaceController.merge caps oversized diffs at 128 KB")
+
+            let tmpRoot = t.tempDirectory("palette-close")
+            let ctrl = WorkspaceController(store: CanvasStore(root: tmpRoot))
+            let sess = WindowSession(controller: ctrl)
+            sess.palette.open(scope: .all)
+            let hadCommands = sess.palette.cachedCommandCount > 0 && !sess.palette.results.isEmpty
+            sess.palette.close()
+            t.check(hadCommands && sess.palette.cachedCommandCount == 0 && sess.palette.results.isEmpty && sess.palette.query.isEmpty,
+                    "CommandPaletteModel.close() releases cached commands, results, and query")
+            ctrl.shutdown()
+            try? FileManager.default.removeItem(at: tmpRoot)
+        }
     }
 }

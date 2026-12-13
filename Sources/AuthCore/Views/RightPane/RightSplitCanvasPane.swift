@@ -10,7 +10,12 @@ struct RightSplitCanvasPane: View {
     var body: some View {
         Group {
             if let doc = split.activeCanvas {
-                ZoomContainerView(camera: split.camera, zoom: split.zoom, doc: doc)
+                HitClippedView(camera: split.camera) {
+                    ZoomContainerView(camera: split.camera, zoom: split.zoom, doc: doc)
+                        .environmentObject(controller)
+                        .environmentObject(split)
+                        .environmentObject(controller.agents)
+                }
             } else {
                 Text("This canvas is no longer available.")
                     .font(.system(size: 12)).foregroundStyle(Theme.textTertiary)

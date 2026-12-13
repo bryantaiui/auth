@@ -9,7 +9,9 @@ extension WorkspaceController {
     func submitPrompt(_ text: String, in canvasId: UUID, parentId: UUID?, agent: AgentProvider, model: String?, effort: String?,
                       heights: [UUID: CGFloat] = [:], customPosition: CanvasPoint? = nil,
                       focusedBlockIds: Set<UUID> = [], overrideACPPrompt: String? = nil,
-                      mergeSourceIds: [UUID]? = nil, recordUndoStep: Bool = true) -> UUID? {
+                      mergeSourceIds: [UUID]? = nil, recordUndoStep: Bool = true,
+                      reviewRun: ReviewRun? = nil, reviewSourceId: UUID? = nil,
+                      useAuto: Bool = false, routingText: String? = nil) -> UUID? {
         let prompt = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !prompt.isEmpty, var doc = documents[canvasId] else { return nil }
         if let pid = parentId {
@@ -30,14 +32,32 @@ extension WorkspaceController {
         if recordUndoStep {
             recordUndo(in: canvasId, label: "Create Card")
         }
-        let catalog = agents.catalog(agent)
-        var block = BlockNode(parentId: parentId, position: position, agent: agent,
-                              modelId: model, modelName: catalog.modelOption?.displayName(for: model),
-                              effortLevel: effort, promptText: prompt)
+        let intent = useAuto ? AutoRouting.intent(for: routingText ?? prompt) : nil
+        var choice = AgentRunChoice(provider: agent, model: model, effort: effort)
+        if let intent {
+            let parent = doc.block(parentId)
+            if autoProviderAvailable(.antigravity) {
+                quotaService.refreshAntigravityIfNeeded(agyBinaryPath: agents.resolvedPaths[.antigravity])
+            }
+            let lock = AutoRouting.branchLock(from: parent, in: doc)
+            let options = AutoRouting.candidates(intent: intent, parent: parent, lock: lock,
+                codexCanWrite: doc.codexWorkspaceWrite == true, quota: autoRoutingQuota, providerAvailable: autoProviderAvailable)
+            if let first = options.first {
+                choice = autoModelChoice(first, intent: intent, catalog: agents.catalog(first.provider), locked: lock != nil)
+            }
+        }
+        let catalog = agents.catalog(choice.provider)
+        var block = BlockNode(parentId: parentId, position: position, agent: choice.provider,
+                              modelId: choice.model, modelName: catalog.modelOption?.displayName(for: choice.model),
+                              effortLevel: choice.effort, promptText: prompt)
+        block.autoIntent = intent
         block.isManuallyPositioned = manuallyPositioned
         block.status = .streaming
         block.focusedBlockIds = focusedBlockIds.isEmpty ? nil : Array(focusedBlockIds)
         block.mergeSourceIds = mergeSourceIds
+        block.reviewRun = reviewRun
+        block.reviewSourceId = reviewSourceId
+        if reviewRun != nil { block.variantGroupId = block.id }
         block.mergeACPPrompt = overrideACPPrompt
         if parentId == nil, doc.blocks.isEmpty, doc.title.hasPrefix("Untitled Canvas") {
             doc.title = Self.title(from: prompt)
@@ -45,7 +65,7 @@ extension WorkspaceController {
         doc.blocks.append(block)
         doc.updatedAt = Date()
         documents[canvasId] = doc
-        rememberComposerChoice(agent: agent, model: model, effort: effort)
+        if !useAuto { rememberComposerChoice(agent: agent, model: model, effort: effort) }
         saveNow(canvasId)
 
         let blockId = block.id
@@ -73,12 +93,15 @@ extension WorkspaceController {
             return TreeLayoutEngine.positionsForDualPair(parent: parent, in: doc.blocks, heights: heights)
         }()
 
-        let hasGit = doc.workspacePath.map { GitCheckpointEngine.isGitRepo($0) && GitCheckpointEngine.hasHeadCommit(in: $0) } ?? false
-        let variantGroup: UUID? = (preferences.isolateAskBothWorktrees && hasGit) ? UUID() : nil
+        let mayHaveGit = doc.workspacePath.map {
+            FileManager.default.fileExists(atPath: ($0 as NSString).appendingPathComponent(".git"))
+        } ?? false
+        let variantGroup: UUID? = (preferences.isolateAskBothWorktrees && mayHaveGit) ? UUID() : nil
 
-        func makeCard(agent: AgentProvider, position: CanvasPoint) -> BlockNode {
-            let model = defaultModel(for: agent)
-            let effort = defaultEffort(for: agent)
+        func makeCard(choice: AgentRunChoice, position: CanvasPoint) -> BlockNode {
+            let agent = choice.provider
+            let model = choice.model ?? defaultModel(for: agent)
+            let effort = choice.effort ?? defaultEffort(for: agent)
             let catalog = agents.catalog(agent)
             var b = BlockNode(parentId: parentId, position: position, agent: agent,
                               modelId: model, modelName: catalog.modelOption?.displayName(for: model),
@@ -89,8 +112,9 @@ extension WorkspaceController {
             return b
         }
 
-        let bAgy = makeCard(agent: .antigravity, position: posAgy)
-        let bClaude = makeCard(agent: .claude, position: posClaude)
+        let pair = configuredComparison
+        let bAgy = makeCard(choice: pair.left, position: posAgy)
+        let bClaude = makeCard(choice: pair.right, position: posClaude)
         if parentId == nil, doc.blocks.isEmpty, doc.title.hasPrefix("Untitled Canvas") {
             doc.title = Self.title(from: prompt)
         }
@@ -209,21 +233,46 @@ extension WorkspaceController {
 
     // MARK: Running a turn
 
-    func runBlock(canvasId: UUID, blockId: UUID, focusedBlockIds: Set<UUID> = [], overrideACPPrompt: String? = nil) async {
-        guard let doc = documents[canvasId], let initialBlock = doc.block(blockId) else { return }
+    func runBlock(canvasId: UUID, blockId: UUID, focusedBlockIds: Set<UUID> = [],
+                  overrideACPPrompt: String? = nil, remainingCandidates: [AutoRouting.Candidate]? = nil) async {
+        guard let doc = documents[canvasId], let initialBlock = doc.block(blockId), initialBlock.status.isActive else { return }
+        let parentForRouting = doc.block(initialBlock.parentId)
+        let lock = initialBlock.autoIntent == nil ? nil : AutoRouting.branchLock(from: parentForRouting, in: doc)
+        let candidates = (remainingCandidates ?? initialBlock.autoIntent.map { intent in
+            AutoRouting.candidates(intent: intent, parent: parentForRouting, lock: lock,
+                codexCanWrite: doc.codexWorkspaceWrite == true, quota: autoRoutingQuota, providerAvailable: autoProviderAvailable)
+        } ?? []).filter { autoRoutingQuota($0.provider) != .exhausted }
+        if initialBlock.autoIntent != nil && candidates.isEmpty {
+            let note = lock.map { "\($0.provider.displayName) has reached its usage limit. Unlock this branch to switch providers." }
+                ?? "Auto has no provider with available usage. Wait for a limit to reset or choose a model manually."
+            activeRunTokens[blockId] = nil
+            finish(canvasId, blockId, status: .error, note: note)
+            return
+        }
         let runToken = UUID()
         activeRunTokens[blockId] = runToken
         updateAttentionTracking()
 
-        // Create an isolated worktree when running an "Ask Both" variant on a git repo.
         var block = initialBlock
+        if let intent = block.autoIntent, let candidate = candidates.first {
+            let choice = autoModelChoice(candidate, intent: intent, catalog: agents.catalog(candidate.provider), locked: lock != nil)
+            mutateBlock(canvasId, blockId, touch: false) {
+                $0.agent = choice.provider
+                $0.modelId = choice.model
+                $0.modelName = agents.catalog(choice.provider).modelOption?.displayName(for: choice.model)
+                $0.effortLevel = choice.effort
+            }
+            block = documents[canvasId]?.block(blockId) ?? block
+        }
+        // Create an isolated worktree when running an "Ask Both" variant on a git repo.
         if let variantGroupId = block.variantGroupId,
            block.worktreePath == nil,
-           preferences.isolateAskBothWorktrees,
+           (preferences.isolateAskBothWorktrees || block.reviewRun?.phase == .implementing),
            let ws = doc.workspacePath {
             let provider = block.agent
+            let variantId = block.id
             let handle = await Task.detached(priority: .userInitiated) {
-                GitWorktreeEngine.createVariantWorktree(baseRepoPath: ws, provider: provider, variantGroupId: variantGroupId)
+                GitWorktreeEngine.createVariantWorktree(baseRepoPath: ws, provider: provider, variantGroupId: variantGroupId, variantId: variantId)
             }.value
             guard documents[canvasId]?.block(blockId) != nil, activeRunTokens[blockId] == runToken else { return }
             if let handle {
@@ -235,13 +284,28 @@ extension WorkspaceController {
                     }
                 }
                 if let refreshed = documents[canvasId]?.block(blockId) { block = refreshed }
+            } else {
+                activeRunTokens[blockId] = nil
+                finish(canvasId, blockId, status: .error, note: "Could not create an isolated Git worktree.")
+                return
             }
         }
 
-        let cwd = block.worktreePath ?? workingDirectory(for: doc)
+        let reviewPath = block.reviewSourceId.flatMap { doc.block($0)?.worktreePath }
+        guard block.reviewRun?.phase != .implementing || block.worktreePath != nil else {
+            activeRunTokens[blockId] = nil
+            finish(canvasId, blockId, status: .error, note: "The implementation requires an isolated Git worktree.")
+            return
+        }
+        guard block.reviewSourceId == nil || reviewPath != nil else {
+            activeRunTokens[blockId] = nil
+            finish(canvasId, blockId, status: .error, note: "The review worktree is unavailable.")
+            return
+        }
+        let cwd = reviewPath ?? block.worktreePath ?? workingDirectory(for: doc)
 
         // Capture a hidden pre-turn Git checkpoint (`refs/auth/checkpoints/...`) without blocking MainActor.
-        if block.checkpointBeforeRef == nil && doc.workspacePath != nil {
+        if block.reviewSourceId == nil && block.checkpointBeforeRef == nil && doc.workspacePath != nil {
             let beforeRef = "refs/auth/checkpoints/\(blockId.uuidString.prefix(8).lowercased())-before"
             let title = Self.title(from: block.promptText)
             let captured = await Task.detached(priority: .userInitiated) {
@@ -259,21 +323,38 @@ extension WorkspaceController {
         let otherChildren = parent.map { p in latestDoc.children(of: p.id).filter { $0.id != blockId }.count } ?? 0
         var route = SessionRouter.route(child: block, parent: parent, parentOtherChildren: otherChildren, cwd: cwd)
         var sessionId: String?
+        var sentPrompt = false
+        var quotaNotice: FailureClassification?
+        var priorSessionContext: SessionContextSnapshot?
         // Hard isolation: a session that was told about another canvas is never reused here.
         if case .reuseParent(let sid) = route, let known = sessionKnownState[sid], known.canvasId != canvasId {
             route = .branchWithContext
         }
 
         do {
+            if let threadId = parent?.acpSessionId, block.agent == .codex, terminalCodexThreads.contains(threadId) {
+                throw ACPError.invalidResponse("Close the Codex terminal session before continuing this branch.")
+            }
             if case .reuseParent(let sid) = route {
                 if sessionOwners[sid] != nil {
                     route = .branchWithContext // parent's turn is still winding down
-                } else if await agents.ensureSession(block.agent, sessionId: sid, cwd: cwd) {
+                } else if await agents.ensureSession(block.agent, sessionId: sid, cwd: cwd, expectedTurnId: parent?.codexTurnId) {
                     sessionId = sid
+                    priorSessionContext = sessionKnownState[sid] ?? latestDoc.sessionSnapshots?[sid]
                     if let p = parent { mutateBlock(canvasId, p.id, touch: false) { $0.ownsSessionTip = false } }
                 } else {
-                    route = .branchWithContext // cold resume failed
+                    route = .branchWithContext
+                    if focusedSession?.activeCanvasId == canvasId {
+                        showToast("Previous session unavailable. Continuing with visible branch context.", icon: "arrow.triangle.branch")
+                    }
                 }
+            }
+            if sessionId == nil, block.agent == .codex, let parent,
+               parent.agent == .codex, parent.status == .completed,
+               let threadId = parent.acpSessionId, let turnId = parent.codexTurnId,
+               parent.sessionCwd == cwd, sessionOwners[threadId] == nil,
+               let fork = try? await agents.forkCodexThread(threadId: threadId, turnId: turnId, cwd: cwd) {
+                sessionId = fork.sessionId
             }
             if sessionId == nil {
                 let info = try await agents.newSession(block.agent, cwd: cwd)
@@ -293,8 +374,21 @@ extension WorkspaceController {
             }
 
             let policy = documents[canvasId]?.permissionPolicy ?? .ask
+            if let intent = block.autoIntent, let candidate = candidates.first {
+                let catalog = agents.sessionCatalog(sid) ?? agents.catalog(block.agent)
+                let choice = autoModelChoice(candidate, intent: intent, catalog: catalog, locked: lock != nil)
+                block.modelId = choice.model
+                block.effortLevel = choice.effort
+                mutateBlock(canvasId, blockId, touch: false) {
+                    $0.modelId = choice.model
+                    $0.modelName = catalog.modelOption?.displayName(for: choice.model)
+                    $0.effortLevel = choice.effort
+                }
+            }
             await agents.configure(block.agent, sessionId: sid, model: block.modelId, effort: block.effortLevel, policy: policy)
-            recordEffectiveConfig(canvasId: canvasId, blockId: blockId, sessionId: sid)
+            if block.agent != .codex || block.autoIntent == nil {
+                recordEffectiveConfig(canvasId: canvasId, blockId: blockId, sessionId: sid)
+            }
 
             if cancelRequested.remove(blockId) != nil {
                 guard activeRunTokens[blockId] == runToken else { return }
@@ -357,8 +451,24 @@ extension WorkspaceController {
                 }
             }
 
-            let stopReason = try await agents.prompt(block.agent, sessionId: sid, text: promptText)
             guard activeRunTokens[blockId] == runToken else { return }
+            sentPrompt = true
+            let stopReason: String
+            if block.agent == .codex {
+                stopReason = try await agents.promptCodex(threadId: sid, cwd: cwd, text: promptText,
+                    model: block.modelId, effort: block.effortLevel,
+                    allowWrites: block.reviewSourceId == nil && latestDoc.codexWorkspaceWrite == true &&
+                        (block.worktreePath ?? latestDoc.workspacePath) == cwd)
+            } else {
+                stopReason = try await agents.prompt(block.agent, sessionId: sid, text: promptText)
+            }
+            guard activeRunTokens[blockId] == runToken else { return }
+            if stopReason == "end_turn",
+               let response = streamingStore.snapshot(for: blockId)?.response,
+               let notice = UsageLimit.notice(response) {
+                quotaNotice = notice
+                throw ACPError.rpc(code: 429, message: notice.cleanMessage, data: nil)
+            }
             activeRunTokens[blockId] = nil
             switch stopReason {
             case "cancelled": finish(canvasId, blockId, status: .cancelled, note: nil, error: nil)
@@ -369,10 +479,54 @@ extension WorkspaceController {
             }
         } catch {
             guard activeRunTokens[blockId] == runToken else { return }
+            let limit = UsageLimit.from(error: error) ?? quotaNotice
+            let modelFamily = UsageLimit.modelFamily(for: error, provider: block.agent)
+            let buffer = streamingStore.buffer(for: blockId)
+            var observedWork = buffer?.hasTurnActivity == true
+            if let limit {
+                rememberAutoQuota(block.agent, failure: limit, modelFamily: modelFamily)
+                let response = streamingStore.snapshot(for: blockId)?.response ?? ""
+                quotaNotice = quotaNotice ?? UsageLimit.notice(response)
+                observedWork = buffer?.hasNonMessageActivity == true || (!response.isEmpty && quotaNotice == nil)
+            }
+            observedWork = observedWork || documents[canvasId]?.block(blockId)?.codexTurnId != nil
+            var alternatives = candidates.dropFirst().filter { autoRoutingQuota($0.provider) != .exhausted }
+            if !observedWork, limit != nil, modelFamily != nil, lock == nil, let intent = block.autoIntent,
+               candidates.first?.conserveQuota == false, autoRoutingQuota(block.agent) != .exhausted {
+                var lighter = AutoRouting.Candidate(block.agent)
+                lighter.conserveQuota = true
+                let choice = autoModelChoice(lighter, intent: intent, catalog: agents.catalog(block.agent), locked: false)
+                if let model = choice.model, model != block.modelId {
+                    alternatives.insert(lighter, at: 0)
+                }
+            }
+            if let next = alternatives.first, cancelRequested.contains(blockId) == false,
+               AutoRouting.permitsFallback(error: error, sentPrompt: sentPrompt, observedWork: observedWork) {
+                if let sid = sessionId {
+                    if case .reuseParent = route, let parent {
+                        mutateBlock(canvasId, parent.id, touch: false) { $0.ownsSessionTip = true }
+                    }
+                    sessionKnownState[sid] = priorSessionContext
+                    mutateCanvas(canvasId, touch: false) { $0.sessionSnapshots?[sid] = priorSessionContext }
+                    if sessionOwners[sid]?.block == blockId { sessionOwners[sid] = nil }
+                }
+                if quotaNotice != nil { streamingStore.begin(blockId: blockId, canvasId: canvasId) }
+                mutateBlock(canvasId, blockId, touch: false) {
+                    if quotaNotice != nil { $0.responseMarkdown = "" }
+                    if next.provider != block.agent { $0.autoSwitchedFrom = block.agent }
+                    $0.acpSessionId = nil
+                    $0.sessionCwd = nil
+                    $0.ownsSessionTip = false
+                }
+                cancelPermissions { $0.blockId == blockId }
+                await runBlock(canvasId: canvasId, blockId: blockId, focusedBlockIds: focusedBlockIds,
+                               overrideACPPrompt: overrideACPPrompt, remainingCandidates: alternatives)
+                return
+            }
             activeRunTokens[blockId] = nil
             cancelRequested.remove(blockId)
             let acpError = error as? ACPError
-            if acpError?.isAuthError == true {
+            if limit == nil && acpError?.isAuthError == true {
                 signInProvider = block.agent
             }
             let wasCancelled = documents[canvasId]?.block(blockId)?.status == .cancelled
@@ -397,16 +551,20 @@ extension WorkspaceController {
     private func finish(_ canvasId: UUID, _ blockId: UUID, status: BlockStatus, note: String?, error: Error? = nil) {
         commitStreamBuffer(blockId, canvasId: canvasId, remove: true)
         stopStallWatchdogIfIdle()
-        let classified = (status == .error) ? FailureClassifier.classify(error: error, message: note) : nil
+        let classified = status == .error ? (error.flatMap { UsageLimit.from(error: $0) } ?? FailureClassifier.classify(error: error, message: note)) : nil
+        let provider = documents[canvasId]?.block(blockId)?.agent
+        let limitFamily = error.flatMap { error in provider.flatMap { UsageLimit.modelFamily(for: error, provider: $0) } }
         mutateBlock(canvasId, blockId) {
             $0.status = status
             if let note { $0.errorMessage = note }
             if let classified {
                 $0.failureKind = classified.kind
                 $0.failureResetAt = classified.resetAt
+                $0.failureLimitFamily = limitFamily
             } else if status == .completed {
                 $0.failureKind = nil
                 $0.failureResetAt = nil
+                $0.failureLimitFamily = nil
             }
             for i in $0.toolCalls.indices where $0.toolCalls[i].status == "pending" || $0.toolCalls[i].status == "in_progress" {
                 if status != .completed { $0.toolCalls[i].status = status == .cancelled ? "cancelled" : "failed" }
@@ -444,12 +602,21 @@ extension WorkspaceController {
                 let targetCwd = updatedBlock.worktreePath ?? workingDirectory(for: doc)
                 let afterRef = "refs/auth/checkpoints/\(blockId.uuidString.prefix(8).lowercased())-after"
                 let title = Self.title(from: updatedBlock.promptText)
+                let startsReview = updatedBlock.reviewRun?.phase == .implementing && status == .completed
                 Task { [weak self] in
                     let captured = await Task.detached(priority: .utility) {
                         GitCheckpointEngine.captureCheckpoint(in: targetCwd, refName: afterRef, message: "Auth post-turn: \(title)")
                     }.value
+                    guard let self else { return }
                     if let captured {
-                        self?.mutateBlock(canvasId, blockId, touch: false) { $0.checkpointAfterRef = captured }
+                        mutateBlock(canvasId, blockId, touch: false) { $0.checkpointAfterRef = captured }
+                    }
+                    if startsReview {
+                        if captured == nil {
+                            mutateBlock(canvasId, blockId) { $0.errorMessage = "Could not save the implementation snapshot." }
+                        }
+                        advanceReviewFlow(canvasId: canvasId, blockId: blockId, status: captured == nil ? .error : .completed)
+                        saveNow(canvasId)
                     }
                 }
             }
@@ -465,6 +632,14 @@ extension WorkspaceController {
         updateAttentionTracking()
         saveNow(canvasId)
 
+        if let block = documents[canvasId]?.block(blockId), block.reviewRun != nil || block.reviewSourceId != nil {
+            if block.reviewRun?.phase != .implementing || status != .completed || block.checkpointBeforeRef == nil {
+                advanceReviewFlow(canvasId: canvasId, blockId: blockId, status: status)
+                saveNow(canvasId)
+            }
+            return
+        }
+
         if status == .completed,
            var queue = queuedPrompts[canvasId],
            !queue.isEmpty {
@@ -476,7 +651,7 @@ extension WorkspaceController {
                 parentId: next.parentBlockId ?? blockId,
                 agent: next.agent,
                 model: next.model,
-                effort: next.effort
+                effort: next.effort, useAuto: next.useAuto, routingText: next.routingText
             )
         }
     }
@@ -506,6 +681,9 @@ extension WorkspaceController {
                 }
             }
         }
+        if block.reviewRun != nil || block.reviewSourceId != nil {
+            advanceReviewFlow(canvasId: cid, blockId: blockId, status: .cancelled)
+        }
     }
 
     /// Aborts a stalled worker and restarts the turn cleanly without discarding prior card context.
@@ -520,6 +698,10 @@ extension WorkspaceController {
 
     func retryBlock(_ blockId: UUID, canvasId cid: UUID) {
         guard let block = documents[cid]?.block(blockId), !block.status.isActive else { return }
+        if block.reviewRun != nil || block.reviewSourceId != nil {
+            showToast("Use Implement and Review to start a new review run.")
+            return
+        }
         recordUndo(in: cid, label: "Retry Card")
         invalidateSessionFingerprints(in: cid, blockIds: [blockId])
         if case .authNeeded = agents.state(block.agent) { agents.terminate(block.agent) }
@@ -533,6 +715,10 @@ extension WorkspaceController {
                 }
                 revList.append(BlockRevision(agent: $0.agent, modelId: $0.modelId, modelName: $0.modelName,
                                              effortLevel: $0.effortLevel, status: .streaming))
+                let maxRevisions = 12
+                if revList.count > maxRevisions {
+                    revList.removeFirst(revList.count - maxRevisions)
+                }
                 $0.revisions = revList
                 $0.activeRevisionIndex = revList.count - 1
             }
@@ -542,9 +728,13 @@ extension WorkspaceController {
             $0.errorMessage = nil
             $0.failureKind = nil
             $0.failureResetAt = nil
+            $0.failureLimitFamily = nil
             $0.status = .streaming
             $0.tokenUsed = nil
-            if $0.ownsSessionTip == false { $0.acpSessionId = nil }
+            if $0.ownsSessionTip == false || $0.agent == .codex { $0.acpSessionId = nil }
+            if $0.agent == .codex { $0.ownsSessionTip = false }
+            $0.codexTurnId = nil
+            $0.isImportedCodexHistory = nil
         }
         streamingStore.begin(blockId: blockId, canvasId: cid)
         startStallWatchdogIfNeeded()
@@ -577,6 +767,11 @@ extension WorkspaceController {
             $0.errorMessage = chosen.errorMessage
             $0.tokenUsed = chosen.tokenUsed
             $0.tokenLimit = chosen.tokenLimit
+            if chosen.agent == .codex {
+                $0.acpSessionId = chosen.codexThreadId
+                $0.codexTurnId = chosen.codexTurnId
+                $0.ownsSessionTip = false
+            }
         }
         scheduleSave(canvasId)
     }
@@ -667,8 +862,17 @@ extension WorkspaceController {
     // MARK: Session updates
 
     func handleSessionUpdate(_ provider: AgentProvider, _ sessionId: String, _ update: JSONValue) {
-        guard let owner = sessionOwners[sessionId] else { return }
+        guard let owner = sessionOwners[sessionId],
+              provider != .codex || activeRunTokens[owner.block] != nil else { return }
         let kind = update["sessionUpdate"]?.string ?? ""
+        switch kind {
+        case "agent_message_chunk", "usage_update":
+            streamingStore.buffer(for: owner.block)?.hasTurnActivity = true
+        case "agent_thought_chunk", "tool_call", "tool_call_update", "plan":
+            streamingStore.buffer(for: owner.block)?.hasTurnActivity = true
+            streamingStore.buffer(for: owner.block)?.hasNonMessageActivity = true
+        default: break
+        }
         switch kind {
         case "agent_message_chunk":
             if let t = update["content"].flatMap(ACPParsing.text(fromContentBlock:)) {
@@ -680,8 +884,7 @@ extension WorkspaceController {
             }
         case "tool_call", "tool_call_update":
             streamingStore.touchActivity(for: owner.block)
-            commitStreamBuffer(owner.block, canvasId: owner.canvas, remove: false)
-            applyToolCall(owner, update, isNew: kind == "tool_call")
+            commitAndApplyToolCall(owner, update)
         case "usage_update":
             streamingStore.touchActivity(for: owner.block)
             mutateBlock(owner.canvas, owner.block, touch: false) {
@@ -741,9 +944,31 @@ extension WorkspaceController {
     }
 
     func commitStreamCheckpoint(canvasId: UUID, blockId: UUID, response: String, thinking: String) {
-        mutateBlock(canvasId, blockId) {
+        mutateBlock(canvasId, blockId, streaming: true) {
             if !$0.responseMarkdown.isEmpty || !response.isEmpty { $0.responseMarkdown = response }
             if !$0.thinkingText.isEmpty || !thinking.isEmpty { $0.thinkingText = thinking }
+        }
+    }
+
+    private func commitAndApplyToolCall(_ owner: (canvas: UUID, block: UUID), _ u: JSONValue) {
+        let snap = streamingStore.snapshot(for: owner.block)
+        let toolId = u["toolCallId"]?.string
+        guard snap != nil || toolId != nil else { return }
+        mutateBlock(owner.canvas, owner.block, streaming: true) { block in
+            if let snap {
+                if !snap.response.isEmpty { block.responseMarkdown = snap.response }
+                if !snap.thinking.isEmpty { block.thinkingText = snap.thinking }
+            }
+            if let toolId {
+                var record: ToolCallRecord
+                let idx = block.toolCalls.firstIndex { $0.id == toolId }
+                if let idx { record = block.toolCalls[idx] } else {
+                    record = ToolCallRecord(id: toolId, title: u["title"]?.string ?? "Tool", kind: u["kind"]?.string,
+                                            status: u["status"]?.string ?? "pending")
+                }
+                Self.merge(into: &record, from: u)
+                if let idx { block.toolCalls[idx] = record } else { block.toolCalls.append(record) }
+            }
         }
     }
 
@@ -765,21 +990,13 @@ extension WorkspaceController {
         }
     }
 
-    private func applyToolCall(_ owner: (canvas: UUID, block: UUID), _ u: JSONValue, isNew: Bool) {
-        guard let toolId = u["toolCallId"]?.string else { return }
-        mutateBlock(owner.canvas, owner.block) { block in
-            var record: ToolCallRecord
-            let idx = block.toolCalls.firstIndex { $0.id == toolId }
-            if let idx { record = block.toolCalls[idx] } else {
-                record = ToolCallRecord(id: toolId, title: u["title"]?.string ?? "Tool", kind: u["kind"]?.string,
-                                        status: u["status"]?.string ?? "pending")
-            }
-            Self.merge(into: &record, from: u)
-            if let idx { block.toolCalls[idx] = record } else { block.toolCalls.append(record) }
-        }
-    }
-
     nonisolated static let maxToolOutputChars = 16_384
+    nonisolated static let maxDiffTextBytes = 128 * 1024
+
+    private nonisolated static func truncateDiffText(_ s: String) -> String {
+        guard s.utf8.count > maxDiffTextBytes else { return s }
+        return String(decoding: s.utf8.prefix(maxDiffTextBytes), as: UTF8.self) + "\n… [diff truncated at 128 KB]"
+    }
 
     /// Merges non-nil ACP tool-call fields; `content` replaces the collection per the ACP spec.
     nonisolated static func merge(into r: inout ToolCallRecord, from u: JSONValue) {
@@ -797,8 +1014,10 @@ extension WorkspaceController {
                     guard let path = item["path"]?.string else { continue }
                     let existing = r.diffs.first { $0.path == path }
                     diffs.removeAll { $0.path == path }
+                    let oldT = item["oldText"]?.string.map(truncateDiffText)
+                    let newT = truncateDiffText(item["newText"]?.string ?? "")
                     diffs.append(FileDiffRecord(id: existing?.id ?? UUID(), path: path,
-                                                oldText: item["oldText"]?.string, newText: item["newText"]?.string ?? ""))
+                                                oldText: oldT, newText: newT))
                 case "content":
                     if let t = item["content"].flatMap(ACPParsing.text(fromContentBlock:)) { texts.append(t) }
                 default:
@@ -842,7 +1061,7 @@ extension WorkspaceController {
         }
     }
 
-    func applyWinningVariant(canvasId: UUID, winnerBlockId: UUID) {
+    func applyWinningVariant(canvasId: UUID, winnerBlockId: UUID, completion: ((Bool) -> Void)? = nil) {
         guard let doc = documents[canvasId],
               let winner = doc.block(winnerBlockId),
               let ws = doc.workspacePath,
@@ -852,17 +1071,27 @@ extension WorkspaceController {
         }
         let groupId = winner.variantGroupId
         let peers = groupId.map { gid in doc.blocks.filter { $0.variantGroupId == gid } } ?? [winner]
+        let operation = groupId ?? winnerBlockId
+        guard !peers.contains(where: { $0.status.isActive }),
+              winner.reviewRun == nil || (winner.reviewRun?.phase == .waitingForApproval && winner.checkpointAfterRef != nil),
+              busyVariantGroups.insert(operation).inserted else {
+            completion?(false)
+            return
+        }
         let baseCommit = winner.checkpointBeforeRef ?? "HEAD"
+        let reviewedRef = winner.reviewRun == nil ? nil : winner.checkpointAfterRef
         let wtToCleanup = peers.compactMap { b -> (path: String, branch: String?)? in
             guard let p = b.worktreePath else { return nil }
             return (p, b.worktreeBranch)
         }
         Task {
+            defer { busyVariantGroups.remove(operation) }
             let result = await Task.detached(priority: .userInitiated) {
                 let res = GitWorktreeEngine.applyVariantToMainRepo(
                     worktreePath: wtPath,
                     baseRepoPath: ws,
-                    baseCommit: baseCommit
+                    baseCommit: baseCommit,
+                    reviewedRef: reviewedRef
                 )
                 if case .success = res {
                     for item in wtToCleanup {
@@ -883,8 +1112,10 @@ extension WorkspaceController {
                     s.compareVariantGroupId = nil
                 }
                 showToast(msg, icon: "checkmark.circle.fill")
+                completion?(true)
             case .failure(let err):
                 showToast(err.localizedDescription, icon: "exclamationmark.triangle.fill", isError: true, duration: 5.0)
+                completion?(false)
             }
         }
     }
@@ -892,6 +1123,11 @@ extension WorkspaceController {
     func discardVariantGroup(canvasId: UUID, groupId: UUID) {
         guard let doc = documents[canvasId], let ws = doc.workspacePath else { return }
         let peers = doc.blocks.filter { $0.variantGroupId == groupId }
+        guard !busyVariantGroups.contains(groupId),
+              !peers.contains(where: { $0.status.isActive || $0.reviewRun?.phase == .reviewing }) else {
+            showToast("Wait for the variants or review to finish before discarding.", isError: true)
+            return
+        }
         let toCleanup = peers.compactMap { b -> (path: String, branch: String?)? in
             guard let p = b.worktreePath else { return nil }
             return (p, b.worktreeBranch)

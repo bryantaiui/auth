@@ -194,6 +194,16 @@ struct PerformanceSettingsSection: View {
             }
             .padding(.vertical, 2)
 
+            ForEach(AgentProvider.allCases) { provider in
+                if let metrics = monitor.workers[provider] {
+                    LabeledContent("\(provider.displayName) worker") {
+                        let cpu = metrics.cpuPercent.map { String(format: "%.1f%% CPU", $0) } ?? "Sampling CPU…"
+                        Text(String(format: "%.1f MB", metrics.memoryMB) + " · " + cpu + " · PID \(metrics.pid)")
+                            .font(.caption.monospacedDigit())
+                    }
+                }
+            }
+
             Toggle("Show live Performance HUD (⌘⇧I)", isOn: Binding(
                 get: { controller.preferences.showPerformanceHUD },
                 set: { v in controller.updatePreferences { $0.showPerformanceHUD = v } }

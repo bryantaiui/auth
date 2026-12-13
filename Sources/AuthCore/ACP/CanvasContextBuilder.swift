@@ -53,10 +53,17 @@ enum CanvasContextBuilder {
     /// Compact deterministic content signature so retried or edited cards are detected by warm sessions.
     static func blockFingerprint(_ b: BlockNode) -> String {
         let ts = Int64((b.updatedAt.timeIntervalSince1970 * 1000).rounded())
-        let respHead = String(b.responseMarkdown.prefix(24))
-        let respTail = String(b.responseMarkdown.suffix(24))
+        let respHead = fnv1a64(b.responseMarkdown.utf8.prefix(48))
+        let respTail = fnv1a64(b.responseMarkdown.utf8.suffix(48))
         let lastTool = b.toolCalls.last?.status ?? ""
-        return "\(ts)|\(b.status.rawValue)|\(b.promptText.count)|\(b.responseMarkdown.count)|\(b.toolCalls.count)|\(b.allDiffs.count)|\(lastTool)|\(respHead.hashValue)|\(respTail.hashValue)"
+        let diffCount = b.toolCalls.reduce(0) { $0 + $1.diffs.count }
+        return "\(ts)|\(b.status.rawValue)|\(b.promptText.count)|\(b.responseMarkdown.count)|\(b.toolCalls.count)|\(diffCount)|\(lastTool)|\(respHead)|\(respTail)"
+    }
+
+    private static func fnv1a64<S: Sequence>(_ bytes: S) -> UInt64 where S.Element == UInt8 {
+        var h: UInt64 = 0xcbf29ce484222325
+        for b in bytes { h ^= UInt64(b); h &*= 0x100000001b3 }
+        return h
     }
 
     static let dataNote = "The user attached these local datasets/files to this canvas. You may inspect, analyze, or script against them directly using their exact paths."
@@ -381,10 +388,16 @@ enum CanvasContextBuilder {
         s.replacingOccurrences(of: "\"", with: "'").replacingOccurrences(of: "\n", with: " ")
     }
 
-    static func timeString(_ d: Date) -> String {
+    private static let timeLock = NSLock()
+    private static let timeFormatter: DateFormatter = {
         let f = DateFormatter()
         f.dateFormat = "HH:mm"
-        return f.string(from: d)
+        return f
+    }()
+
+    static func timeString(_ d: Date) -> String {
+        timeLock.lock(); defer { timeLock.unlock() }
+        return timeFormatter.string(from: d)
     }
 
     static func formatBytes(_ n: Int64) -> String {

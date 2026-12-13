@@ -61,15 +61,15 @@ struct InlineCanvasComposer: View {
                 initialAgent: session.composerAgent,
                 compact: true,
                 autofocus: true,
-                syncWithCanvasAgent: true,
                 showPermissionPicker: true,
                 respondsToFocusShortcut: false,
                 externalText: draftTextBinding,
                 onSubmitBoth: { text in
                     session.submitInlineDraftBoth(text: text)
                 },
-                onSubmit: { text, agent, model, effort in
-                    session.submitInlineDraft(text: text, agent: agent, model: model, effort: effort)
+                onSubmit: { text, choice, raw in
+                    session.submitInlineDraft(text: text, agent: choice?.provider ?? session.composerAgent,
+                                              model: choice?.model, effort: choice?.effort, useAuto: choice == nil, routingText: raw)
                 },
                 onStop: {}
             )

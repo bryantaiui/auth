@@ -29,6 +29,17 @@ extension WorkspaceController {
             let candidates = ["\(home)/.local/bin/claude", "/opt/homebrew/bin/claude", "/usr/local/bin/claude"]
             let claude = candidates.first(where: BinaryResolver.isExecutable) ?? "claude"
             command = "\(Self.shellQuote(claude)) auth login"
+        case .codex:
+            let codex = BinaryResolver.resolve(.codex, override: preferences.binaryOverride(for: .codex)) ?? "codex"
+            do {
+                try FileManager.default.createDirectory(at: agents.codexHome, withIntermediateDirectories: true,
+                                                        attributes: [.posixPermissions: 0o700])
+            } catch {
+                showToast("Could not create Auth’s Codex storage.", isError: true)
+                return
+            }
+            let root = Self.shellQuote(agents.codexHome.path)
+            command = "CODEX_HOME=\(root) CODEX_SQLITE_HOME=\(root) \(Self.shellQuote(codex)) login"
         }
         let script = """
         #!/bin/zsh -l

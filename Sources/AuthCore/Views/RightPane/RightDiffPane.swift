@@ -17,6 +17,9 @@ struct RightDiffPane: View {
     @State private var diffs: [GitDiffFile] = []
     @State private var isLoading = false
     @State private var confirmRestoreUseAfter: Bool? = nil
+    @State private var reloadTask: Task<Void, Never>? = nil
+    @State private var undoFile: (path: String, canvas: UUID, block: UUID)?
+    @State private var restoring = false
 
     private var selectedBlock: BlockNode? {
         guard let doc = session.activeCanvas else { return nil }
@@ -53,24 +56,52 @@ struct RightDiffPane: View {
                 ScrollView {
                     LazyVStack(alignment: .leading, spacing: 12) {
                         ForEach(diffs) { file in
-                            DiffView(
-                                diff: FileDiffRecord(path: file.path, oldText: file.oldText, newText: file.newText),
+                            VStack(alignment: .trailing, spacing: 4) {
+                                HStack {
+                                    Button("Open File") { session.inspectFile(path: file.path, relativeTo: activeRepoPath) }
+                                    if scope == .blockSnapshot, let canvas = session.activeCanvasId,
+                                       let block = selectedBlock, block.checkpointAfterRef != nil, !file.status.hasPrefix("R") {
+                                        Button("Undo This File…") { undoFile = (file.path, canvas, block.id) }.disabled(restoring)
+                                    }
+                                }.buttonStyle(.link)
+                                DiffView(
+                                diff: FileDiffRecord(id: Self.stableDiffId(for: file.path), path: file.path, oldText: file.oldText, newText: file.newText),
                                 displayPath: file.path,
                                 onCommentLine: { lineNumber, preview in
                                     promptForLineComment(file: file.path, lineNumber: lineNumber, preview: preview)
                                 }
-                            )
+                                )
+                            }
                         }
                     }
                     .padding(12)
                 }
             }
         }
-        .onAppear(perform: reload)
+        .onAppear {
+            if session.reviewedBlockId != nil { scope = .blockSnapshot }
+            reload()
+        }
+        .onChange(of: session.reviewedBlockId) { _, _ in scope = .blockSnapshot; reload() }
+        .confirmationDialog("Undo this file’s changes?", isPresented: Binding(
+            get: { undoFile != nil }, set: { if !$0 { undoFile = nil } }
+        )) {
+            Button("Undo File", role: .destructive) {
+                if let file = undoFile, file.canvas == session.activeCanvasId, file.block == selectedBlock?.id {
+                    restoreFile(file.path)
+                }
+                undoFile = nil
+            }
+        } message: { Text(undoFile?.path ?? "") }
         .onChange(of: session.activeCanvasId) { _, _ in reload() }
         .onChange(of: session.selectedBlockId) { _, _ in reload() }
         .onChange(of: session.pageBlockId) { _, _ in reload() }
+        .onChange(of: selectedBlock?.checkpointAfterRef) { _, _ in reload() }
         .onChange(of: scope) { _, _ in reload() }
+        .onDisappear {
+            reloadTask?.cancel()
+            reloadTask = nil
+        }
         .confirmationDialog("Restore workspace snapshot?", isPresented: Binding(
             get: { confirmRestoreUseAfter != nil },
             set: { if !$0 { confirmRestoreUseAfter = nil } }
@@ -192,18 +223,57 @@ struct RightDiffPane: View {
         }
     }
 
+    private static func stableDiffId(for path: String) -> UUID {
+        var h1: UInt64 = 0xcbf29ce484222325
+        var h2: UInt64 = 0x9e3779b97f4a7c15
+        for b in path.utf8 {
+            h1 ^= UInt64(b); h1 &*= 0x100000001b3
+            h2 &+= UInt64(b) &* 0x517cc1b727220a95
+            h2 = (h2 ^ (h2 >> 30)) &* 0xbf58476d1ce4e5b9
+        }
+        let bytes = (
+            UInt8((h1 >> 56) & 0xff), UInt8((h1 >> 48) & 0xff), UInt8((h1 >> 40) & 0xff), UInt8((h1 >> 32) & 0xff),
+            UInt8((h1 >> 24) & 0xff), UInt8((h1 >> 16) & 0xff), UInt8(((h1 >> 8) & 0x0f) | 0x40), UInt8(h1 & 0xff),
+            UInt8(((h2 >> 56) & 0x3f) | 0x80), UInt8((h2 >> 48) & 0xff), UInt8((h2 >> 40) & 0xff), UInt8((h2 >> 32) & 0xff),
+            UInt8((h2 >> 24) & 0xff), UInt8((h2 >> 16) & 0xff), UInt8((h2 >> 8) & 0xff), UInt8(h2 & 0xff)
+        )
+        return UUID(uuid: bytes)
+    }
+
+    private func restoreFile(_ path: String) {
+        guard let repo = activeRepoPath, let block = selectedBlock, !block.status.isActive,
+              let before = block.checkpointBeforeRef, let after = block.checkpointAfterRef else { return }
+        restoring = true
+        Task {
+            let result = await Task.detached(priority: .userInitiated) {
+                GitCheckpointEngine.undoFile(in: repo, path: path, before: before, after: after)
+            }.value
+            restoring = false
+            switch result {
+            case .restored: controller.showToast("File restored. Backup checkpoint saved.")
+            case .changedSinceTurn: controller.showToast("The file changed after this turn. Review its current diff first.", isError: true)
+            case .unavailable: controller.showToast("Could not safely undo this file.", isError: true)
+            }
+            reload()
+        }
+    }
+
     private func reload() {
+        reloadTask?.cancel()
         guard let repoPath = activeRepoPath else {
             gitStatus = nil
             diffs = []
+            isLoading = false
+            reloadTask = nil
             return
         }
         let currentScope = scope
         let beforeRef = selectedBlock?.checkpointBeforeRef
         let afterRef = selectedBlock?.checkpointAfterRef
         isLoading = true
-        Task.detached(priority: .userInitiated) {
+        reloadTask = Task.detached(priority: .userInitiated) {
             let status = GitCheckpointEngine.statusSummary(in: repoPath)
+            if Task.isCancelled { return }
             let files: [GitDiffFile]
             if currentScope == .blockSnapshot, let beforeRef {
                 if let afterRef {
@@ -214,6 +284,7 @@ struct RightDiffPane: View {
             } else {
                 files = GitCheckpointEngine.workingTreeDiffs(in: repoPath)
             }
+            if Task.isCancelled { return }
             await MainActor.run {
                 gitStatus = status
                 diffs = files

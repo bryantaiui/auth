@@ -9,6 +9,9 @@ struct UnifiedAgentModelPicker: View {
     let agent: AgentProvider
     let model: String?
     let effort: String?
+    var automaticTitle: String? = nil
+    var routingParentId: UUID? = nil
+    var onSelectAuto: (() -> Void)? = nil
     var onSelectAgent: (AgentProvider) -> Void
     var onSelectModel: (String) -> Void
     var onSelectEffort: (String) -> Void
@@ -21,16 +24,22 @@ struct UnifiedAgentModelPicker: View {
         let cat = agents.catalog(agent)
         let effectiveModel = model ?? cat.modelOption?.currentValue
         let modelName = cat.modelOption?.displayName(for: effectiveModel)
-        let effortName = cat.effortOption?.displayName(for: effort ?? cat.effortOption?.currentValue)
+        let effortOption = cat.effortOption(for: effectiveModel)
+        let effortName = effortOption?.displayName(for: effort ?? effortOption?.currentValue)
 
         Button { open.toggle() } label: {
             HStack(spacing: 6) {
-                ModelIconView(provider: agent, modelValue: effectiveModel, modelName: modelName, size: 13)
-                Text(modelName ?? agent.displayName)
+                if let automaticTitle {
+                    Image(systemName: automaticTitle == "Auto" ? "sparkles" : "lock")
+                        .font(.system(size: 12, weight: .medium))
+                } else {
+                    ModelIconView(provider: agent, modelValue: effectiveModel, modelName: modelName, size: 13)
+                }
+                Text(automaticTitle ?? modelName ?? agent.displayName)
                     .font(Theme.font(12.5, weight: .medium))
                     .foregroundStyle(Theme.textPrimary)
                     .lineLimit(1)
-                if let effortName {
+                if automaticTitle == nil, let effortName {
                     Text(EffortLabel.short(effortName))
                         .font(Theme.font(12, weight: .regular))
                         .foregroundStyle(Theme.textSecondary)
@@ -51,13 +60,17 @@ struct UnifiedAgentModelPicker: View {
         }
         .buttonStyle(.plain)
         .onHover { hovering = $0 }
-        .help("\(agent.displayName) · \(modelName ?? "model") · \(effortName ?? "default effort")")
+        .help(automaticTitle == nil ? "\(agent.displayName) · \(modelName ?? "model") · \(effortName ?? "default effort")"
+              : "Auth chooses the model and reasoning effort when you send.")
         .popover(isPresented: $open, arrowEdge: .top) {
             AuthPopoverContainer(width: 338, padding: 8) {
                 ModelPickerPopover(
                     agent: agent,
                     model: model,
                     effort: effort,
+                    automaticTitle: automaticTitle,
+                    routingParentId: routingParentId,
+                    onSelectAuto: onSelectAuto,
                     onSelectAgent: onSelectAgent,
                     onSelectModel: onSelectModel,
                     onSelectEffort: onSelectEffort,
@@ -95,6 +108,9 @@ struct ModelPickerPopover: View {
     let agent: AgentProvider
     let model: String?
     let effort: String?
+    var automaticTitle: String? = nil
+    var routingParentId: UUID? = nil
+    var onSelectAuto: (() -> Void)? = nil
     var onSelectAgent: (AgentProvider) -> Void
     var onSelectModel: (String) -> Void
     var onSelectEffort: (String) -> Void
@@ -165,7 +181,7 @@ struct ModelPickerPopover: View {
         }
         .onKeyPress(.rightArrow) {
             if effortDrill == nil, let h = highlighted, items.indices.contains(h) {
-                if let eOpt = agents.catalog(items[h].provider).effortOption, !eOpt.options.isEmpty {
+                if let eOpt = agents.catalog(items[h].provider).effortOption(for: items[h].choice.value), !eOpt.options.isEmpty {
                     effortDrill = items[h]
                     return .handled
                 }
@@ -189,16 +205,45 @@ struct ModelPickerPopover: View {
     private func mainModelList(items: [FlatItem]) -> some View {
         let agyModels = antigravityItems
         let claudeModels = claudeItems
+        let codexModels = codexItems
         let allClaudeCount = agents.catalog(.claude).modelOption?.options.count ?? 0
 
-        Text("Model")
+        if let onSelectAuto {
+            PopoverRow(title: "Auto", subtitle: "Choose a model and effort for each turn",
+                       action: { onSelectAuto(); onClose() }) {
+                Image(systemName: automaticTitle == "Auto" ? "checkmark" : "sparkles")
+            }
+            if let doc = session.activeCanvas, let parent = doc.block(routingParentId), !parent.status.isActive {
+                let lock = AutoRouting.branchLock(from: parent, in: doc)
+                if lock != nil {
+                    PopoverRow(title: "Unlock This Branch", action: {
+                        session.setBranchRouting(.automatic, from: parent.id)
+                        onSelectAuto()
+                        onClose()
+                    }) { Image(systemName: "lock.open") }
+                }
+                let target = automaticTitle == nil
+                    ? AgentRunChoice(provider: agent, model: model, effort: effort)
+                    : AgentRunChoice(provider: parent.agent, model: parent.modelId, effort: parent.effortLevel)
+                if target != lock {
+                    PopoverRow(title: "Lock Branch to \(target.provider.displayName)", action: {
+                        session.setBranchRouting(.locked(target), from: parent.id)
+                        onSelectAuto()
+                        onClose()
+                    }) { Image(systemName: "lock") }
+                }
+            }
+            PopoverDivider()
+        }
+
+        Text(onSelectAuto == nil ? "Model" : "Model for Next Turn")
             .font(Theme.font(12, weight: .medium))
             .foregroundStyle(Theme.textSecondary)
             .padding(.horizontal, 10)
             .padding(.top, 4)
             .padding(.bottom, 4)
 
-        if agyModels.isEmpty && claudeModels.isEmpty {
+        if agyModels.isEmpty && claudeModels.isEmpty && codexModels.isEmpty {
             HStack(spacing: 8) {
                 if agents.state(agent) == .starting { ProgressView().controlSize(.small) }
                 Text(emptyText(for: agent))
@@ -261,6 +306,17 @@ struct ModelPickerPopover: View {
                                 .buttonStyle(.plain)
                             }
                         }
+                        if !codexModels.isEmpty {
+                            PopoverDivider()
+                            Text("Codex")
+                                .font(Theme.font(11.5, weight: .medium))
+                                .foregroundStyle(Theme.textTertiary)
+                                .padding(.horizontal, 10).padding(.vertical, 4)
+                            let offset = agyModels.count + claudeModels.count
+                            ForEach(Array(codexModels.enumerated()), id: \.element.id) { index, item in
+                                modelRow(item: item, globalIndex: offset + index).id(offset + index)
+                            }
+                        }
                     }
                 }
                 .frame(maxHeight: 330)
@@ -301,11 +357,12 @@ struct ModelPickerPopover: View {
         let cat = agents.catalog(item.provider)
         let activeModel = (item.provider == agent ? model : controller.defaultModel(for: item.provider))
             ?? cat.modelOption?.currentValue
-        let isSelected = (item.provider == agent) && (item.choice.value == activeModel)
+        let isSelected = automaticTitle == nil && item.provider == agent && item.choice.value == activeModel
         let activeEffortVal = (item.provider == agent ? effort : controller.defaultEffort(for: item.provider))
             ?? cat.effortOption?.currentValue
-        let effortName = cat.effortOption?.displayName(for: activeEffortVal)
-        let hasEffort = (cat.effortOption?.options.isEmpty == false)
+        let itemEffort = cat.effortOption(for: item.choice.value)
+        let effortName = itemEffort?.displayName(for: activeEffortVal)
+        let hasEffort = (itemEffort?.options.isEmpty == false)
 
         return HStack(spacing: 9) {
             Button {
@@ -366,7 +423,7 @@ struct ModelPickerPopover: View {
     @ViewBuilder
     private func effortSubpage(for item: FlatItem) -> some View {
         let cat = agents.catalog(item.provider)
-        let effortOpt = cat.effortOption
+        let effortOpt = cat.effortOption(for: item.choice.value)
         let choices = effortOpt?.options ?? []
         let current = (item.provider == agent ? effort : controller.defaultEffort(for: item.provider))
             ?? effortOpt?.currentValue
@@ -454,8 +511,12 @@ struct ModelPickerPopover: View {
         return filtered.map { FlatItem(provider: .claude, choice: $0) }
     }
 
+    private var codexItems: [FlatItem] {
+        (agents.catalog(.codex).modelOption?.options ?? []).map { FlatItem(provider: .codex, choice: $0) }
+    }
+
     private var visibleItems: [FlatItem] {
-        antigravityItems + claudeItems
+        antigravityItems + claudeItems + codexItems
     }
 
     private func pickModel(_ item: FlatItem) {
@@ -501,7 +562,7 @@ struct ModelPickerPopover: View {
     }
 
     private func stepEffort(_ delta: Int) {
-        guard let option = agents.catalog(agent).effortOption, !option.options.isEmpty else { return }
+        guard let option = agents.catalog(agent).effortOption(for: model), !option.options.isEmpty else { return }
         let current = effort ?? option.currentValue
         let idx = option.options.firstIndex { $0.value == current } ?? 0
         let next = clamp(idx + delta, 0, option.options.count - 1)

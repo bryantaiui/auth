@@ -78,7 +78,39 @@ enum JSONValue: Codable, Equatable, Hashable, Sendable {
         return data
     }
 
-    static func parse(_ data: Data) -> JSONValue? { try? JSONDecoder().decode(JSONValue.self, from: data) }
+    static func parse(_ data: Data) -> JSONValue? {
+        guard let obj = try? JSONSerialization.jsonObject(with: data, options: [.fragmentsAllowed]) else {
+            return nil
+        }
+        return fromFoundation(obj)
+    }
+
+    private static func fromFoundation(_ any: Any) -> JSONValue {
+        if any is NSNull { return .null }
+        if let s = any as? String { return .string(s) }
+        if let num = any as? NSNumber {
+            if CFGetTypeID(num) == CFBooleanGetTypeID() {
+                return .bool(num.boolValue)
+            }
+            if CFNumberIsFloatType(num as CFNumber) {
+                return .double(num.doubleValue)
+            }
+            return .int(num.intValue)
+        }
+        if let arr = any as? [Any] {
+            var out: [JSONValue] = []
+            out.reserveCapacity(arr.count)
+            for item in arr { out.append(fromFoundation(item)) }
+            return .array(out)
+        }
+        if let dict = any as? [String: Any] {
+            var out: [String: JSONValue] = [:]
+            out.reserveCapacity(dict.count)
+            for (k, v) in dict { out[k] = fromFoundation(v) }
+            return .object(out)
+        }
+        return .null
+    }
 
     var compactDescription: String {
         guard let d = try? JSONEncoder().encode(self) else { return "" }
@@ -157,6 +189,13 @@ struct AgentCatalog: Codable, Equatable, Sendable {
     var configOptions: [AgentConfigOption] = []
     var modes: [AgentMode] = []
     var currentModeId: String?
+    var effortsByModel: [String: [AgentConfigChoice]]?
+
+    func effortOption(for model: String?) -> AgentConfigOption? {
+        guard let model, let choices = effortsByModel?[model] else { return effortOption }
+        return AgentConfigOption(id: "effort", name: "Reasoning effort", category: "thought_level",
+                                 currentValue: nil, options: choices)
+    }
 
     var modelOption: AgentConfigOption? { configOptions.first { $0.category == "model" } ?? configOptions.first { $0.id == "model" } }
     var effortOption: AgentConfigOption? {
@@ -241,13 +280,15 @@ struct PendingPermissionRequest: Identifiable, Equatable, Sendable {
     var hasUnverifiablePaths: Bool = false
     var detail: String?
     var securityWarning: String? = nil
+    var codexMethod: String?
+    var codexQuestions: [CodexQuestion]?
     var options: [PermissionOptionInfo]
     var receivedAt = Date()
 
     /// Antigravity sends clarifying user questions over `session/request_permission`
     /// with toolCallId prefixed by `interaction_`. Never auto-approve these.
     var isUserQuestion: Bool {
-        toolCallId?.hasPrefix("interaction_") == true
+        codexQuestions != nil || toolCallId?.hasPrefix("interaction_") == true
     }
 
     init(rpcId: JSONValue, provider: AgentProvider, params: JSONValue) {

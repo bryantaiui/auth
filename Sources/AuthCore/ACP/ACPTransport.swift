@@ -89,10 +89,17 @@ final class ACPTransport: @unchecked Sendable {
         var overflowBytes = 0
         lock.lock()
         lineBuffer.append(data)
-        while let nl = lineBuffer.firstIndex(of: 0x0A) {
-            let line = lineBuffer[lineBuffer.startIndex..<nl]
-            lineBuffer.removeSubrange(lineBuffer.startIndex...nl)
-            if let trimmed = Self.trim(Data(line)) { lines.append(trimmed) }
+        var cursor = lineBuffer.startIndex
+        while let nl = lineBuffer[cursor...].firstIndex(of: 0x0A) {
+            if let trimmed = Self.trim(lineBuffer[cursor..<nl]) { lines.append(trimmed) }
+            cursor = lineBuffer.index(after: nl)
+        }
+        if cursor > lineBuffer.startIndex {
+            if cursor == lineBuffer.endIndex {
+                lineBuffer.removeAll(keepingCapacity: lineBuffer.count <= 262_144)
+            } else {
+                lineBuffer.removeSubrange(lineBuffer.startIndex..<cursor)
+            }
         }
         if lineBuffer.count > Self.maxLineBufferBytes {
             overflowBytes = lineBuffer.count
@@ -124,13 +131,21 @@ final class ACPTransport: @unchecked Sendable {
     private func consumeStderr(_ data: Data) {
         lock.lock(); defer { lock.unlock() }
         stderrPartial.append(data)
-        while let nl = stderrPartial.firstIndex(of: 0x0A) {
-            let line = String(decoding: stderrPartial[stderrPartial.startIndex..<nl], as: UTF8.self)
-            stderrPartial.removeSubrange(stderrPartial.startIndex...nl)
+        var cursor = stderrPartial.startIndex
+        while let nl = stderrPartial[cursor...].firstIndex(of: 0x0A) {
+            let line = String(decoding: stderrPartial[cursor..<nl], as: UTF8.self)
             stderrRing.append(line)
             if stderrRing.count > Self.stderrCapacity { stderrRing.removeFirst(stderrRing.count - Self.stderrCapacity) }
+            cursor = stderrPartial.index(after: nl)
         }
-        if stderrPartial.count > 64 * 1024 { stderrPartial.removeAll() }
+        if cursor > stderrPartial.startIndex {
+            if cursor == stderrPartial.endIndex {
+                stderrPartial.removeAll(keepingCapacity: stderrPartial.count <= 65_536)
+            } else {
+                stderrPartial.removeSubrange(stderrPartial.startIndex..<cursor)
+            }
+        }
+        if stderrPartial.count > 64 * 1024 { stderrPartial.removeAll(keepingCapacity: false) }
     }
 
     // MARK: Writing

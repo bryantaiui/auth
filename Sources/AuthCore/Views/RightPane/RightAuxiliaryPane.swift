@@ -69,6 +69,9 @@ struct RightAuxiliaryPane: View {
             tab(.terminal)
             tab(.data)
             tab(.diff)
+            tab(.inbox)
+            tab(.files)
+            tab(.library)
             if let split = session.splitSession, let id = split.activeCanvasId { tab(.splitCanvas(id)) }
             Text(session.rightPaneTool.title)
                 .font(.system(size: 12, weight: .semibold))
@@ -115,6 +118,9 @@ struct RightAuxiliaryPane: View {
         case .terminal: RightTerminalPane(model: session.terminal)
         case .data: RightDataPane()
         case .diff: RightDiffPane()
+        case .inbox: AgentInboxView()
+        case .files: FileInspectorView()
+        case .library: CanvasLibraryView()
         case .splitCanvas:
             if let split = session.splitSession {
                 RightSplitCanvasPane(split: split)
@@ -139,6 +145,12 @@ struct RightAuxiliaryPane: View {
                     if !hoveringHandle { hoveringHandle = true; NSCursor.resizeLeftRight.push() }
                 case .ended:
                     if hoveringHandle { hoveringHandle = false; NSCursor.pop() }
+                }
+            }
+            .onDisappear {
+                if hoveringHandle {
+                    hoveringHandle = false
+                    NSCursor.pop()
                 }
             }
             .highPriorityGesture(

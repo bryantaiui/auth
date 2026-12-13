@@ -11,6 +11,7 @@ struct RightDataPane: View {
     @State private var knowledgeOpen = true
     @State private var outputs: [OutputFile] = []
     @State private var knowledgeItems: [ProjectKnowledgeItem] = []
+    @State private var tocEntries: [TableOfContents.Entry] = []
     @State private var dropTargeted = false
 
     var body: some View {
@@ -41,10 +42,15 @@ struct RightDataPane: View {
         .onAppear {
             refreshOutputs()
             refreshKnowledge()
+            refreshTOC()
         }
         .onChange(of: session.activeCanvasId) { _, _ in
             refreshOutputs()
             refreshKnowledge()
+            refreshTOC()
+        }
+        .onChange(of: session.activeCanvas?.updatedAt) { _, _ in
+            refreshTOC()
         }
     }
 
@@ -120,7 +126,7 @@ struct RightDataPane: View {
     // MARK: Table of contents
 
     private func tocSection(_ doc: CanvasDocument) -> some View {
-        let entries = TableOfContents.entries(for: doc)
+        let entries = tocEntries
         return HubSection(title: "Table of contents", count: entries.count, isOpen: $tocOpen) {
             if entries.isEmpty {
                 VStack(spacing: 6) {
@@ -258,6 +264,8 @@ struct DataItemRow: View {
 }
 
 struct OutputRow: View {
+    private static let relativeFormatter = RelativeDateTimeFormatter()
+
     @EnvironmentObject var controller: WorkspaceController
     @EnvironmentObject var session: WindowSession
     let file: OutputFile
@@ -273,7 +281,7 @@ struct OutputRow: View {
                 .frame(width: 18)
             Text(file.name).font(.system(size: 12.5)).foregroundStyle(Theme.textPrimary).lineLimit(1)
             Spacer(minLength: 4)
-            Text(RelativeDateTimeFormatter().localizedString(for: file.modified, relativeTo: Date()))
+            Text(Self.relativeFormatter.localizedString(for: file.modified, relativeTo: Date()))
                 .font(.system(size: 10.5)).foregroundStyle(Theme.textTertiary).lineLimit(1)
         }
         .padding(.horizontal, 6).padding(.vertical, 5)
@@ -328,6 +336,10 @@ extension RightDataPane {
                 }
             }
         }
+    }
+
+    private func refreshTOC() {
+        tocEntries = session.activeCanvas.map { TableOfContents.entries(for: $0) } ?? []
     }
 
     private func refreshKnowledge() {

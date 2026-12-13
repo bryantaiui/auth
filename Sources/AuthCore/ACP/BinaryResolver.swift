@@ -51,15 +51,26 @@ enum BinaryResolver {
         case .claude:
             return ["/opt/homebrew/bin/claude-agent-acp", "/usr/local/bin/claude-agent-acp",
                     "\(home)/.local/bin/claude-agent-acp", "\(home)/.nvm/current/bin/claude-agent-acp"]
+        case .codex:
+            return ["/opt/homebrew/bin/codex", "/usr/local/bin/codex", "\(home)/.local/bin/codex",
+                    "/Applications/ChatGPT.app/Contents/Resources/codex-cli/CodexCLI.app/Contents/MacOS/codex"]
         }
     }
 
     static func executableName(for provider: AgentProvider) -> String {
-        provider == .antigravity ? "agy" : "claude-agent-acp"
+        switch provider {
+        case .antigravity: return "agy"
+        case .claude: return "claude-agent-acp"
+        case .codex: return "codex"
+        }
     }
 
     static func launchArguments(for provider: AgentProvider) -> [String] {
-        provider == .antigravity ? ["acp"] : []
+        switch provider {
+        case .antigravity: return ["acp"]
+        case .claude: return []
+        case .codex: return ["app-server", "--listen", "stdio://"]
+        }
     }
 
     static func isExecutable(_ path: String) -> Bool {

@@ -69,13 +69,19 @@ enum Theme {
 
     // MARK: Callouts
 
+    private static let noteCalloutColor = dynamic(dark: 0x6EA8FE, light: 0x2563EB)
+    private static let tipCalloutColor = dynamic(dark: 0x4CC38A, light: 0x1A7F4B)
+    private static let importantCalloutColor = dynamic(dark: 0xA78BFA, light: 0x7C3AED)
+    private static let warningCalloutColor = dynamic(dark: 0xEAB308, light: 0xA16207)
+    private static let cautionCalloutColor = dynamic(dark: 0xE53935, light: 0xC62020)
+
     static func calloutColor(_ kind: CalloutKind) -> Color {
         switch kind {
-        case .note: return dynamic(dark: 0x6EA8FE, light: 0x2563EB)
-        case .tip: return dynamic(dark: 0x4CC38A, light: 0x1A7F4B)
-        case .important: return dynamic(dark: 0xA78BFA, light: 0x7C3AED)
-        case .warning: return dynamic(dark: 0xEAB308, light: 0xA16207)
-        case .caution: return dynamic(dark: 0xE53935, light: 0xC62020)
+        case .note: return noteCalloutColor
+        case .tip: return tipCalloutColor
+        case .important: return importantCalloutColor
+        case .warning: return warningCalloutColor
+        case .caution: return cautionCalloutColor
         }
     }
 
@@ -137,7 +143,13 @@ enum Theme {
     static let diffAdded = dynamic(dark: 0x2EA043, light: 0x2EA043, darkAlpha: 0.18, lightAlpha: 0.14)
     static let diffRemoved = dynamic(dark: 0xF85149, light: 0xF85149, darkAlpha: 0.18, lightAlpha: 0.12)
 
-    static func agentColor(_ p: AgentProvider) -> Color { p == .antigravity ? antigravity : claude }
+    static func agentColor(_ p: AgentProvider) -> Color {
+        switch p {
+        case .antigravity: return antigravity
+        case .claude: return claude
+        case .codex: return textPrimary
+        }
+    }
 
     // MARK: Typography & metrics (Antigravity-prioritized geometric sans + JetBrains Mono)
 
@@ -174,49 +186,79 @@ enum Theme {
         return preferred.first { available.contains($0) }
     }()
 
+    private static let cachedUIFontNames: [Int: String] = {
+        guard let family = resolvedUIFontFamily else { return [:] }
+        if family == "Avenir Next" {
+            return [
+                0: "AvenirNext-Regular",
+                1: "AvenirNext-Medium",
+                2: "AvenirNext-DemiBold",
+                3: "AvenirNext-Bold"
+            ]
+        }
+        var map: [Int: String] = [:]
+        for (bucket, weight) in [(0, NSFont.Weight.regular), (1, .medium), (2, .semibold), (3, .bold)] {
+            if let f = resolveNSFont(family: family, size: 13, weight: weight) {
+                map[bucket] = f.fontName
+            }
+        }
+        return map
+    }()
+
+    private static let cachedMonoFontNames: [Int: String] = {
+        guard let family = resolvedMonoFamily, family.hasPrefix("JetBrains Mono") else { return [:] }
+        var map: [Int: String] = [:]
+        for (bucket, suffix) in [(0, "Regular"), (1, "Medium"), (2, "SemiBold"), (3, "Bold")] {
+            let psName = family == "JetBrains Mono NL" ? "JetBrainsMonoNL-\(suffix)" : "JetBrainsMono-\(suffix)"
+            if NSFont(name: psName, size: 12.5) != nil {
+                map[bucket] = psName
+            }
+        }
+        return map
+    }()
+
+    private static func weightBucket(_ weight: Font.Weight) -> Int {
+        switch weight {
+        case .bold, .heavy, .black: return 3
+        case .semibold: return 2
+        case .medium: return 1
+        default: return 0
+        }
+    }
+
+    private static func weightBucket(_ weight: NSFont.Weight) -> Int {
+        if weight >= .bold { return 3 }
+        if weight >= .semibold { return 2 }
+        if weight >= .medium { return 1 }
+        return 0
+    }
+
     static func font(_ size: CGFloat, weight: Font.Weight = .regular) -> Font {
         guard !useSystemFont, let family = resolvedUIFontFamily else {
             return .system(size: size, weight: weight)
         }
-        if family == "Avenir Next" {
-            return Font.custom(avenirNextPostScriptName(for: weight), size: size)
-        }
-        let nsWeight = nsFontWeight(from: weight)
-        if let resolved = resolveNSFont(family: family, size: size, weight: nsWeight) {
-            return Font.custom(resolved.fontName, size: size)
+        if let name = cachedUIFontNames[weightBucket(weight)] {
+            return Font.custom(name, size: size)
         }
         return Font.custom(family, size: size).weight(weight)
     }
 
     static func nsFont(_ size: CGFloat, weight: NSFont.Weight = .regular) -> NSFont {
-        guard !useSystemFont, let family = resolvedUIFontFamily else {
+        guard !useSystemFont, resolvedUIFontFamily != nil else {
             return .systemFont(ofSize: size, weight: weight)
         }
-        if family == "Avenir Next", let f = NSFont(name: avenirNextPostScriptName(for: weight), size: size) {
+        if let name = cachedUIFontNames[weightBucket(weight)], let f = NSFont(name: name, size: size) {
             return f
-        }
-        if let resolved = resolveNSFont(family: family, size: size, weight: weight) {
-            return resolved
         }
         return .systemFont(ofSize: size, weight: weight)
     }
 
     static func monoFont(_ size: CGFloat, weight: Font.Weight = .regular) -> Font {
-        guard !useSystemFont, let family = resolvedMonoFamily else {
+        guard !useSystemFont, resolvedMonoFamily != nil else {
             return .system(size: size, weight: weight, design: .monospaced)
         }
-        if family.hasPrefix("JetBrains Mono") {
-            let suffix: String
-            switch weight {
-            case .bold, .heavy, .black: suffix = "Bold"
-            case .semibold: suffix = "SemiBold"
-            case .medium: suffix = "Medium"
-            default: suffix = "Regular"
-            }
-            let psName = family == "JetBrains Mono NL" ? "JetBrainsMonoNL-\(suffix)" : "JetBrainsMono-\(suffix)"
-            if NSFont(name: psName, size: size) != nil {
-                return Font.custom(psName, size: size)
-            }
+        if let psName = cachedMonoFontNames[weightBucket(weight)] {
+            return Font.custom(psName, size: size)
         }
         return .system(size: size, weight: weight, design: .monospaced)
     }
@@ -271,9 +313,8 @@ enum Theme {
 
     static var mono: Font { monoFont(12.5, weight: .regular) }
     static var monoNS: NSFont {
-        if !useSystemFont, let family = resolvedMonoFamily {
-            let psName = family == "JetBrains Mono NL" ? "JetBrainsMonoNL-Regular" : "JetBrainsMono-Regular"
-            if let f = NSFont(name: psName, size: 12.5) { return f }
+        if !useSystemFont, let psName = cachedMonoFontNames[0], let f = NSFont(name: psName, size: 12.5) {
+            return f
         }
         return NSFont.monospacedSystemFont(ofSize: 12.5, weight: .regular)
     }

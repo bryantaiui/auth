@@ -139,94 +139,242 @@ struct ConnectorLayer: View {
     let selectedId: UUID?
     let heights: [UUID: CGFloat]
 
+    @ViewBuilder
     var body: some View {
-        let byId = Dictionary(blocks.map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
-        let scale = max(viewport.scale, 0.05)
+        if connectors.isEmpty && draft == nil {
+            EmptyView()
+        } else {
+            canvasBody
+        }
+    }
+
+    @ViewBuilder
+    private var canvasBody: some View {
+        let labeled = connectors.filter { !($0.label?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true) }
 
         ZStack(alignment: .topLeading) {
-            Canvas { ctx, _ in
-                for conn in connectors {
-                    guard let worldCurve = ConnectorGeometry.curve(for: conn, byId: byId, heights: heights) else { continue }
-                    let c = toScreen(worldCurve)
-                    let isSel = conn.id == selectedId
-                    let color = strokeColor(conn.color, selected: isSel)
-                    let lw = max(1.2, (isSel ? 2.4 : 1.8) * scale)
-                    var path = Path()
-                    path.move(to: c.start)
-                    path.addCurve(to: c.end, control1: c.c1, control2: c.c2)
+            ConnectorStrokeLayer(blocks: blocks, connectors: connectors, draft: draft,
+                                 viewport: viewport, selectedId: selectedId, heights: heights)
+                .allowsHitTesting(false)
 
-                    let style: StrokeStyle = conn.style == .dashed
-                        ? StrokeStyle(lineWidth: lw, lineCap: .round, dash: [max(4, 7 * scale), max(3, 5 * scale)])
-                        : StrokeStyle(lineWidth: lw, lineCap: .round)
-
-                    if isSel {
-                        ctx.stroke(path, with: .color(color.opacity(0.28)), style: StrokeStyle(lineWidth: lw + 4 * scale, lineCap: .round))
+            if !labeled.isEmpty {
+                let byId = Dictionary(blocks.map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
+                let scale = max(viewport.scale, 0.05)
+                ForEach(labeled) { conn in
+                    if let label = conn.label?.trimmingCharacters(in: .whitespacesAndNewlines),
+                       let worldCurve = ConnectorGeometry.curve(for: conn, byId: byId, heights: heights) {
+                        let mid = TreeLayoutEngine.worldToScreen(worldCurve.midpoint, viewport)
+                        Text(label)
+                            .font(.system(size: max(9.5, 11 * min(scale, 1.2)), weight: .medium))
+                            .foregroundStyle(Theme.textPrimary)
+                            .padding(.horizontal, 7)
+                            .padding(.vertical, 2.5)
+                            .background(Capsule().fill(Theme.cardBackground))
+                            .overlay(Capsule().strokeBorder(strokeColor(conn.color, selected: conn.id == selectedId).opacity(0.6)))
+                            .position(mid)
+                            .allowsHitTesting(false)
                     }
-                    ctx.stroke(path, with: .color(color), style: style)
-                    let head = ConnectorGeometry.arrowheadPath(curve: c, size: max(7, 10 * scale))
-                    ctx.fill(head, with: .color(color))
-                }
-
-                if let draft, let from = byId[draft.fromBlockId] {
-                    let fr = TreeLayoutEngine.rect(from, heights: heights)
-                    let startW = ConnectorGeometry.anchorPoint(on: fr, anchor: draft.fromAnchor)
-                    let (endW, toAnchor): (CGPoint, ConnectorAnchor) = {
-                        if let tid = draft.hoveredTargetBlockId, let target = byId[tid] {
-                            let tr = TreeLayoutEngine.rect(target, heights: heights)
-                            let (_, ta) = ConnectorGeometry.resolveAnchors(from: fr, to: tr,
-                                                                           fromAnchor: draft.fromAnchor, toAnchor: .auto)
-                            return (ConnectorGeometry.anchorPoint(on: tr, anchor: ta), ta)
-                        }
-                        let dx = draft.currentWorldPoint.x - fr.midX
-                        let dy = draft.currentWorldPoint.y - fr.midY
-                        let autoIn: ConnectorAnchor = abs(dx) >= abs(dy) ? (dx >= 0 ? .left : .right) : (dy >= 0 ? .top : .bottom)
-                        return (draft.currentWorldPoint, autoIn)
-                    }()
-                    let worldCurve = ConnectorGeometry.curve(start: startW, fromAnchor: draft.fromAnchor,
-                                                             end: endW, toAnchor: toAnchor)
-                    let c = toScreen(worldCurve)
-                    let lw = max(1.5, 2.0 * scale)
-                    var path = Path()
-                    path.move(to: c.start)
-                    path.addCurve(to: c.end, control1: c.c1, control2: c.c2)
-                    ctx.stroke(path, with: .color(Theme.accent),
-                               style: StrokeStyle(lineWidth: lw, lineCap: .round, dash: [max(4, 6 * scale), max(3, 4 * scale)]))
-                    ctx.fill(ConnectorGeometry.arrowheadPath(curve: c, size: max(8, 11 * scale)), with: .color(Theme.accent))
-                }
-            }
-            .allowsHitTesting(false)
-
-            // Labels centered along each labeled connector
-            ForEach(connectors) { conn in
-                if let label = conn.label?.trimmingCharacters(in: .whitespacesAndNewlines), !label.isEmpty,
-                   let worldCurve = ConnectorGeometry.curve(for: conn, byId: byId, heights: heights) {
-                    let mid = TreeLayoutEngine.worldToScreen(worldCurve.midpoint, viewport)
-                    Text(label)
-                        .font(.system(size: max(9.5, 11 * min(scale, 1.2)), weight: .medium))
-                        .foregroundStyle(Theme.textPrimary)
-                        .padding(.horizontal, 7)
-                        .padding(.vertical, 2.5)
-                        .background(Capsule().fill(Theme.cardBackground))
-                        .overlay(Capsule().strokeBorder(strokeColor(conn.color, selected: conn.id == selectedId).opacity(0.6)))
-                        .position(mid)
-                        .allowsHitTesting(false)
                 }
             }
         }
     }
 
-    private func toScreen(_ c: ConnectorGeometry.Curve) -> ConnectorGeometry.Curve {
-        ConnectorGeometry.Curve(
-            start: TreeLayoutEngine.worldToScreen(c.start, viewport),
-            c1: TreeLayoutEngine.worldToScreen(c.c1, viewport),
-            c2: TreeLayoutEngine.worldToScreen(c.c2, viewport),
-            end: TreeLayoutEngine.worldToScreen(c.end, viewport)
-        )
-    }
-
     private func strokeColor(_ color: CardColor, selected: Bool) -> Color {
         if let tint = Theme.cardTint(color) { return tint.accent }
         return selected ? Theme.accent : Theme.textTertiary.opacity(0.85)
+    }
+}
+
+private struct ConnectorStrokeLayer: NSViewRepresentable {
+    let blocks: [BlockNode]
+    let connectors: [CanvasConnector]
+    let draft: DraftConnector?
+    let viewport: ViewportState
+    let selectedId: UUID?
+    let heights: [UUID: CGFloat]
+
+    func makeNSView(context: Context) -> ConnectorNSView { ConnectorNSView() }
+
+    func updateNSView(_ nsView: ConnectorNSView, context: Context) {
+        nsView.update(blocks: blocks, connectors: connectors, draft: draft,
+                      viewport: viewport, selectedId: selectedId, heights: heights)
+    }
+
+    final class ConnectorNSView: NSView {
+        private let worldLayer = CALayer()
+        private var strokeLayers: [CAShapeLayer] = []
+        private var lineSpecs: [(layer: CAShapeLayer, screenWidth: CGFloat, extraWorldWidth: CGFloat)] = []
+        private let draftLayer = CAShapeLayer()
+        private let draftHeadLayer = CAShapeLayer()
+        private var lastFingerprint: Int?
+
+        override var isOpaque: Bool { false }
+        override var isFlipped: Bool { true }
+        override func hitTest(_ point: NSPoint) -> NSView? { nil }
+
+        override init(frame frameRect: NSRect) {
+            super.init(frame: frameRect)
+            setup()
+        }
+
+        required init?(coder: NSCoder) {
+            super.init(coder: coder)
+            setup()
+        }
+
+        private func setup() {
+            wantsLayer = true
+            layer = CALayer()
+            layer?.masksToBounds = false
+            layer?.setValue(true, forKey: "authSkipScaleBoost")
+            worldLayer.anchorPoint = .zero
+            worldLayer.position = .zero
+            draftLayer.fillColor = nil
+            draftLayer.lineCap = .round
+            layer?.addSublayer(worldLayer)
+        }
+
+        func update(blocks: [BlockNode], connectors: [CanvasConnector], draft: DraftConnector?,
+                    viewport: ViewportState, selectedId: UUID?, heights: [UUID: CGFloat]) {
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            defer { CATransaction.commit() }
+
+            let s = max(viewport.scale.isFinite ? viewport.scale : 1.0, 0.05)
+            worldLayer.transform = CATransform3DScale(
+                CATransform3DMakeTranslation(viewport.offsetX, viewport.offsetY, 0),
+                s, s, 1
+            )
+
+            let isDark = effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+            var hasher = Hasher()
+            hasher.combine(isDark)
+            hasher.combine(selectedId)
+            hasher.combine(connectors.count)
+            for c in connectors {
+                hasher.combine(c.id)
+                hasher.combine(c.fromBlockId)
+                hasher.combine(c.toBlockId)
+                hasher.combine(c.fromAnchor.rawValue)
+                hasher.combine(c.toAnchor.rawValue)
+                hasher.combine(c.color.rawValue)
+                hasher.combine(c.style.rawValue)
+                hasher.combine(c.label)
+            }
+            hasher.combine(draft?.fromBlockId)
+            hasher.combine(draft?.fromAnchor.rawValue)
+            hasher.combine(draft?.hoveredTargetBlockId)
+            hasher.combine(draft?.currentWorldPoint.x.bitPattern)
+            hasher.combine(draft?.currentWorldPoint.y.bitPattern)
+            hasher.combine(blocks.count)
+            for b in blocks {
+                hasher.combine(b.id)
+                hasher.combine(b.position.x.bitPattern)
+                hasher.combine(b.position.y.bitPattern)
+                hasher.combine(b.customWidth?.bitPattern ?? 0)
+                hasher.combine(b.customHeight?.bitPattern ?? 0)
+                hasher.combine(heights[b.id]?.bitPattern ?? 0)
+            }
+            let fp = hasher.finalize()
+            if lastFingerprint == fp {
+                for spec in lineSpecs {
+                    spec.layer.lineWidth = max(1.2, spec.screenWidth * s) / s + spec.extraWorldWidth
+                }
+                if draft != nil {
+                    draftLayer.lineWidth = max(1.5, 2.0 * s) / s
+                }
+                return
+            }
+            lastFingerprint = fp
+
+            let byId = Dictionary(blocks.map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
+
+            // Clear old shape sublayers
+            for sub in strokeLayers { sub.removeFromSuperlayer() }
+            strokeLayers.removeAll(keepingCapacity: true)
+            lineSpecs.removeAll(keepingCapacity: true)
+            draftLayer.removeFromSuperlayer()
+            draftHeadLayer.removeFromSuperlayer()
+
+            for conn in connectors {
+                guard let worldCurve = ConnectorGeometry.curve(for: conn, byId: byId, heights: heights) else { continue }
+                let isSel = conn.id == selectedId
+                let nsColor = nsStrokeColor(conn.color, selected: isSel, isDark: isDark)
+                let baseScreenW: CGFloat = isSel ? 2.4 : 1.8
+                let lw = max(1.2, baseScreenW * s) / s
+
+                let path = CGMutablePath()
+                path.move(to: worldCurve.start)
+                path.addCurve(to: worldCurve.end, control1: worldCurve.c1, control2: worldCurve.c2)
+
+                if isSel {
+                    let halo = CAShapeLayer()
+                    halo.fillColor = nil
+                    halo.strokeColor = nsColor.withAlphaComponent(0.28).cgColor
+                    halo.lineWidth = lw + 4
+                    halo.lineCap = .round
+                    halo.path = path
+                    worldLayer.addSublayer(halo)
+                    strokeLayers.append(halo)
+                    lineSpecs.append((halo, baseScreenW, 4))
+                }
+
+                let line = CAShapeLayer()
+                line.fillColor = nil
+                line.strokeColor = nsColor.cgColor
+                line.lineWidth = lw
+                line.lineCap = .round
+                if conn.style == .dashed {
+                    line.lineDashPattern = [7, 5]
+                }
+                line.path = path
+                worldLayer.addSublayer(line)
+                strokeLayers.append(line)
+                lineSpecs.append((line, baseScreenW, 0))
+
+                let head = CAShapeLayer()
+                head.fillColor = nsColor.cgColor
+                head.path = ConnectorGeometry.arrowheadPath(curve: worldCurve, size: max(7, 10)).cgPath
+                worldLayer.addSublayer(head)
+                strokeLayers.append(head)
+            }
+
+            if let draft, let from = byId[draft.fromBlockId] {
+                let fr = TreeLayoutEngine.rect(from, heights: heights)
+                let startW = ConnectorGeometry.anchorPoint(on: fr, anchor: draft.fromAnchor)
+                let (endW, toAnchor): (CGPoint, ConnectorAnchor) = {
+                    if let tid = draft.hoveredTargetBlockId, let target = byId[tid] {
+                        let tr = TreeLayoutEngine.rect(target, heights: heights)
+                        let (_, ta) = ConnectorGeometry.resolveAnchors(from: fr, to: tr,
+                                                                       fromAnchor: draft.fromAnchor, toAnchor: .auto)
+                        return (ConnectorGeometry.anchorPoint(on: tr, anchor: ta), ta)
+                    }
+                    let dx = draft.currentWorldPoint.x - fr.midX
+                    let dy = draft.currentWorldPoint.y - fr.midY
+                    let autoIn: ConnectorAnchor = abs(dx) >= abs(dy) ? (dx >= 0 ? .left : .right) : (dy >= 0 ? .top : .bottom)
+                    return (draft.currentWorldPoint, autoIn)
+                }()
+                let worldCurve = ConnectorGeometry.curve(start: startW, fromAnchor: draft.fromAnchor, end: endW, toAnchor: toAnchor)
+                let accentNS = NSColor(hex: isDark ? 0xE53935 : 0xC62020)
+                let p = CGMutablePath()
+                p.move(to: worldCurve.start)
+                p.addCurve(to: worldCurve.end, control1: worldCurve.c1, control2: worldCurve.c2)
+                draftLayer.strokeColor = accentNS.cgColor
+                draftLayer.lineWidth = max(1.5, 2.0 * s) / s
+                draftLayer.lineDashPattern = [6, 4]
+                draftLayer.path = p
+                draftHeadLayer.fillColor = accentNS.cgColor
+                draftHeadLayer.path = ConnectorGeometry.arrowheadPath(curve: worldCurve, size: 11).cgPath
+                worldLayer.addSublayer(draftLayer)
+                worldLayer.addSublayer(draftHeadLayer)
+            }
+        }
+
+        private func nsStrokeColor(_ color: CardColor, selected: Bool, isDark: Bool) -> NSColor {
+            if let tint = Theme.cardTint(color) { return NSColor(tint.accent) }
+            if selected { return NSColor(hex: isDark ? 0xE53935 : 0xC62020) }
+            return isDark ? NSColor(white: 0.65, alpha: 0.85) : NSColor(white: 0.35, alpha: 0.85)
+        }
     }
 }
 
@@ -324,7 +472,7 @@ struct ConnectorFloatingToolbar: View {
         }
         .padding(.horizontal, 9)
         .frame(height: 32)
-        .background(Capsule().fill(.regularMaterial))
+        .background(Capsule().fill(Theme.popoverBackground.opacity(0.94)))
         .overlay(Capsule().strokeBorder(Theme.cardBorder))
         .shadow(color: .black.opacity(0.16), radius: 8, y: 3)
         .fixedSize()

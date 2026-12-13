@@ -60,6 +60,43 @@ extension WorkspaceController {
         }
     }
 
+    /// Background-copy variant used by the UI so copying multi-hundred-MB datasets never blocks the main thread.
+    func uploadDataFilesAsync(_ urls: [URL], to canvasId: UUID) {
+        let dir = store.dataDirectory(for: canvasId)
+        ioQueue.async { [weak self] in
+            let fm = FileManager.default
+            try? fm.createDirectory(at: dir, withIntermediateDirectories: true)
+            var copied: [URL] = []
+            var firstError: String?
+            for url in urls {
+                var dest = dir.appendingPathComponent(url.lastPathComponent)
+                var n = 2
+                while fm.fileExists(atPath: dest.path) {
+                    let base = url.deletingPathExtension().lastPathComponent
+                    let ext = url.pathExtension
+                    dest = dir.appendingPathComponent(ext.isEmpty ? "\(base) \(n)" : "\(base) \(n).\(ext)")
+                    n += 1
+                }
+                do {
+                    try fm.copyItem(at: url, to: dest)
+                    copied.append(dest)
+                } catch {
+                    if firstError == nil { firstError = "Couldn't copy \(url.lastPathComponent): \(error.localizedDescription)" }
+                }
+            }
+            DispatchQueue.main.async {
+                MainActor.assumeIsolated {
+                    guard let self else { return }
+                    if let firstError { self.showToast(firstError, isError: true) }
+                    if !copied.isEmpty {
+                        self.addDataItems(copied, to: canvasId, storage: .managedCopy)
+                        self.showToast("Uploaded \(copied.count) item\(copied.count == 1 ? "" : "s") to Data")
+                    }
+                }
+            }
+        }
+    }
+
     /// Total size of the given files (folders count as zero) — used for the >500 MB upload warning.
     nonisolated static func totalFileSize(_ urls: [URL]) -> Int64 {
         urls.reduce(0) { sum, u in

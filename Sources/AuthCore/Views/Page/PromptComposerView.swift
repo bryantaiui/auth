@@ -14,7 +14,7 @@ struct PromptComposerView: View {
     var initialAgent: AgentProvider
     var compact: Bool = false
     var autofocus: Bool = true
-    var syncWithCanvasAgent: Bool = false
+    var routingParentId: UUID? = nil
     var showPermissionPicker: Bool = true
     var showAttachButton: Bool = true
     /// The primary composer for the current mode takes focus on ⌘K.
@@ -25,15 +25,18 @@ struct PromptComposerView: View {
     var dockToggleHelp: String? = nil
     var onToggleDock: (() -> Void)? = nil
     var onSubmitBoth: ((String) -> Void)? = nil
-    var onSubmit: (String, AgentProvider, String?, String?) -> Void
+    var onSubmit: (String, AgentRunChoice?, String) -> Void
     var onStop: () -> Void
 
     @State private var internalText = ""
     @State private var height: CGFloat = 22
-    @State private var agent: AgentProvider = .antigravity
-    @State private var model: String?
-    @State private var effort: String?
-    @State private var configured = false
+    private var agent: AgentProvider { session.composerOverride?.provider ?? initialAgent }
+    private var model: String? { session.composerOverride?.model ?? controller.defaultModel(for: agent) }
+    private var effort: String? { session.composerOverride?.effort ?? controller.defaultEffort(for: agent) }
+    private var branchLock: AgentRunChoice? {
+        guard let doc = session.activeCanvas, let routingParentId else { return nil }
+        return AutoRouting.branchLock(from: doc.block(routingParentId), in: doc)
+    }
     @State private var activeToken: ComposerActiveToken? = nil
     @State private var suggestions: [ComposerSuggestion] = []
     @State private var historyCursor: Int? = nil
@@ -90,9 +93,12 @@ struct PromptComposerView: View {
                     agent: agent,
                     model: model,
                     effort: effort,
-                    onSelectAgent: { select(agent: $0) },
-                    onSelectModel: { model = $0; controller.rememberComposerChoice(agent: agent, model: $0, effort: nil) },
-                    onSelectEffort: { effort = $0; controller.rememberComposerChoice(agent: agent, model: nil, effort: $0) },
+                    automaticTitle: session.composerOverride == nil ? (branchLock.map { "Locked · \($0.provider.displayName)" } ?? "Auto") : nil,
+                    routingParentId: routingParentId,
+                    onSelectAuto: { session.composerOverride = nil },
+                    onSelectAgent: { selectChoice(agent: $0, model: nil, effort: nil) },
+                    onSelectModel: { selectChoice(agent: agent, model: $0, effort: effort) },
+                    onSelectEffort: { selectChoice(agent: agent, model: model, effort: $0) },
                     onSelectChoice: { chosenAgent, chosenModel, chosenEffort in
                         selectChoice(agent: chosenAgent, model: chosenModel, effort: chosenEffort)
                     }
@@ -122,8 +128,8 @@ struct PromptComposerView: View {
                     Button(action: { sendBoth(onSubmitBoth) }) {
                         HStack(spacing: 4) {
                             HStack(spacing: -3) {
-                                AgentIconView(provider: .antigravity, size: 10)
-                                AgentIconView(provider: .claude, size: 10)
+                                AgentIconView(provider: controller.configuredComparison.left.provider, size: 10)
+                                AgentIconView(provider: controller.configuredComparison.right.provider, size: 10)
                             }
                             Text("Both").font(Theme.font(11.5, weight: .medium))
                         }
@@ -134,7 +140,8 @@ struct PromptComposerView: View {
                     }
                     .buttonStyle(.plain)
                     .disabled(!canSend)
-                    .help("Ask Both Antigravity and Claude in parallel side-by-side cards")
+                    .help("Ask \(controller.configuredComparison.left.provider.displayName) and \(controller.configuredComparison.right.provider.displayName) in parallel")
+                    .contextMenu { Button("Configure Ask Both…") { session.showComparisonSettings = true } }
                 }
 
                 actionButton
@@ -158,23 +165,6 @@ struct PromptComposerView: View {
             session.attachDroppedFiles(files)
             return true
         }
-        .onAppear {
-            guard !configured else { return }
-            configured = true
-            select(agent: initialAgent, propagate: false)
-        }
-        .onChange(of: session.composerAgent) { _, newAgent in
-            guard syncWithCanvasAgent, newAgent != agent else { return }
-            select(agent: newAgent, propagate: false)
-        }
-        .onChange(of: session.agentHandoffRequest) { _, req in
-            guard let req, respondsToFocusShortcut, req.agent != agent else { return }
-            select(agent: req.agent, propagate: false)
-        }
-        .onChange(of: agents.catalogs[agent]) { _, _ in fillMissingDefaults() }
-        // Model/effort choices are sticky per provider, so every composer on that provider follows along.
-        .onChange(of: controller.preferences.defaultModels[agent.rawValue]) { _, v in if let v, v != model { model = v } }
-        .onChange(of: controller.preferences.defaultEfforts[agent.rawValue]) { _, v in if let v, v != effort { effort = v } }
     }
 
     /// "N data" indicator: how many attached Data items the agent will see (opens the Data panel).
@@ -234,7 +224,9 @@ struct PromptComposerView: View {
         textBinding.wrappedValue = ""
         suggestions = []
         activeToken = nil
-        onSubmit(buildFormattedPrompt(from: raw), agent, model, effort)
+        let choice = session.composerOverride
+        session.composerOverride = nil
+        onSubmit(buildFormattedPrompt(from: raw), choice, raw)
     }
 
     private func queueCurrentPrompt() {
@@ -246,15 +238,18 @@ struct PromptComposerView: View {
         textBinding.wrappedValue = ""
         suggestions = []
         activeToken = nil
-        let parentId = session.pageBlockId ?? session.selectedBlockId
+        let useAuto = session.composerOverride == nil
         controller.enqueuePrompt(
             buildFormattedPrompt(from: raw),
             in: cid,
-            parentBlockId: parentId,
+            parentBlockId: routingParentId,
             agent: agent,
             model: model,
-            effort: effort
+            effort: effort,
+            useAuto: useAuto,
+            routingText: raw
         )
+        session.composerOverride = nil
     }
 
     private func steerCurrentPrompt() {
@@ -267,13 +262,18 @@ struct PromptComposerView: View {
         textBinding.wrappedValue = ""
         suggestions = []
         activeToken = nil
+        let active = session.activeCanvas?.block(targetId)
+        let choice = session.composerOverride ?? active.map {
+            AgentRunChoice(provider: $0.agent, model: $0.modelId, effort: $0.effortLevel)
+        }
+        session.composerOverride = nil
         controller.steerActiveBlock(
             in: cid,
             blockId: targetId,
             text: buildFormattedPrompt(from: raw),
-            agent: agent,
-            model: model,
-            effort: effort
+            agent: choice?.provider ?? agent,
+            model: choice?.model,
+            effort: choice?.effort
         )
     }
 
@@ -405,7 +405,7 @@ struct PromptComposerView: View {
         switch token.kind {
         case .mention:
             if let ws = session.activeCanvas?.workspacePath {
-                let allPaths = Array(Set(WorkspaceFileIndex.shared.indexSync(for: ws).values.flatMap { $0 })).sorted()
+                let allPaths = WorkspaceFileIndex.shared.cachedPaths(for: ws)
                 let matching = q.isEmpty ? Array(allPaths.prefix(6)) : allPaths.filter { $0.lowercased().contains(q) }.prefix(6).map { $0 }
                 for f in matching {
                     out.append(ComposerSuggestion(
@@ -445,7 +445,7 @@ struct PromptComposerView: View {
                 }
             }
         case .skill:
-            let items = ProjectKnowledgeEngine.scanUserGlobalSkills()
+            let items = ProjectKnowledgeEngine.cachedUserGlobalSkills()
             for item in items where item.kind == .skill {
                 if q.isEmpty || item.title.lowercased().contains(q) {
                     out.append(ComposerSuggestion(
@@ -523,38 +523,11 @@ struct PromptComposerView: View {
         }
     }
 
-    private func select(agent newAgent: AgentProvider, propagate: Bool = true) {
-        agent = newAgent
-        model = controller.defaultModel(for: newAgent)
-        effort = controller.defaultEffort(for: newAgent)
-        if agents.catalog(newAgent).configOptions.isEmpty {
-            agents.ensureCatalog(newAgent)
-        }
-        if propagate && syncWithCanvasAgent && session.composerAgent != newAgent {
-            session.setCanvasDefaultAgent(newAgent)
-        }
-    }
-
-    private func selectChoice(agent newAgent: AgentProvider, model newModel: String?, effort newEffort: String?) {
-        agent = newAgent
-        model = newModel ?? controller.defaultModel(for: newAgent)
-        effort = newEffort ?? controller.defaultEffort(for: newAgent)
-        controller.rememberComposerChoice(agent: newAgent, model: model, effort: effort)
-        if agents.catalog(newAgent).configOptions.isEmpty {
-            agents.ensureCatalog(newAgent)
-        }
-        if syncWithCanvasAgent && session.composerAgent != newAgent {
-            session.setCanvasDefaultAgent(newAgent)
-        }
-    }
-
-    private func fillMissingDefaults() {
-        if model == nil { model = controller.defaultModel(for: agent) }
-        if effort == nil { effort = controller.defaultEffort(for: agent) }
-        // Drop selections the agent no longer offers.
-        let cat = agents.catalog(agent)
-        if let m = model, let opt = cat.modelOption, !opt.options.contains(where: { $0.value == m }) { model = opt.currentValue }
-        if let e = effort, let opt = cat.effortOption, !opt.options.contains(where: { $0.value == e }) { effort = opt.currentValue }
+    private func selectChoice(agent: AgentProvider, model: String?, effort: String?) {
+        let choice = AgentRunChoice(provider: agent, model: model ?? controller.defaultModel(for: agent),
+                                    effort: effort ?? controller.defaultEffort(for: agent))
+        session.composerOverride = choice
+        controller.rememberComposerChoice(agent: choice.provider, model: choice.model, effort: choice.effort)
     }
 
     @ViewBuilder private var actionButton: some View {

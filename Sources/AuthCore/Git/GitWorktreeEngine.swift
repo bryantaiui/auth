@@ -18,7 +18,8 @@ enum GitWorktreeEngine {
     static func createVariantWorktree(
         baseRepoPath: String,
         provider: AgentProvider,
-        variantGroupId: UUID
+        variantGroupId: UUID,
+        variantId: UUID? = nil
     ) -> WorktreeHandle? {
         guard let root = GitCheckpointEngine.repoRoot(for: baseRepoPath),
               GitCheckpointEngine.hasHeadCommit(in: root) else {
@@ -32,8 +33,9 @@ enum GitWorktreeEngine {
         let groupDir = worktreesRoot.appendingPathComponent(variantGroupId.uuidString, isDirectory: true)
         try? FileManager.default.createDirectory(at: groupDir, withIntermediateDirectories: true)
 
-        let wtURL = groupDir.appendingPathComponent(provider.rawValue, isDirectory: true)
-        let branch = "auth/variant-\(variantGroupId.uuidString.prefix(8).lowercased())-\(provider.rawValue)"
+        let name = provider.rawValue + (variantId.map { "-" + $0.uuidString.lowercased() } ?? "")
+        let wtURL = groupDir.appendingPathComponent(name, isDirectory: true)
+        let branch = "auth/variant-\(variantGroupId.uuidString.prefix(8).lowercased())-\(name)"
 
         // Remove stale leftover directory if a previous attempt crashed mid-way.
         if FileManager.default.fileExists(atPath: wtURL.path) {
@@ -53,7 +55,7 @@ enum GitWorktreeEngine {
 
         // Capture a baseline checkpoint inside the worktree AFTER dirty propagation so variantDiffs &
         // applyVariantToMainRepo isolate only edits produced inside this worktree (no re-create conflicts on pre-existing untracked files).
-        let wtBaseRef = "refs/auth/checkpoints/wt-base-\(variantGroupId.uuidString.prefix(8).lowercased())-\(provider.rawValue)"
+        let wtBaseRef = "refs/auth/checkpoints/wt-base-\(variantGroupId.uuidString.prefix(8).lowercased())-\(name)"
         let snapshotRef = GitCheckpointEngine.captureCheckpoint(
             in: wtURL.path,
             refName: wtBaseRef,
@@ -75,7 +77,8 @@ enum GitWorktreeEngine {
     static func applyVariantToMainRepo(
         worktreePath: String,
         baseRepoPath: String,
-        baseCommit: String
+        baseCommit: String,
+        reviewedRef: String? = nil
     ) -> Result<String, Error> {
         guard let root = GitCheckpointEngine.repoRoot(for: baseRepoPath) else {
             return .failure(NSError(domain: "AuthWorktree", code: 1, userInfo: [NSLocalizedDescriptionKey: "Workspace is not a git repository."]))
@@ -96,14 +99,23 @@ enum GitWorktreeEngine {
             refName: wtEndRef,
             message: "Variant end snapshot"
         )
+        defer {
+            if let endRef { _ = GitCheckpointEngine.runGit(["update-ref", "-d", endRef], in: worktreePath) }
+        }
+        if let reviewedRef {
+            guard let endRef, GitCheckpointEngine.runGit(
+                ["diff", "--quiet", reviewedRef, endRef, "--"], in: worktreePath
+            ).status == 0 else {
+                return .failure(NSError(domain: "AuthWorktree", code: 4, userInfo: [
+                    NSLocalizedDescriptionKey: "The worktree changed after implementation. Run a new review before applying."
+                ]))
+            }
+        }
         let diffArgs = endRef.map { ["diff", "--binary", baseCommit, $0] } ?? ["diff", "--binary", baseCommit]
         if endRef == nil {
             _ = GitCheckpointEngine.runGit(["add", "-N", "."], in: worktreePath)
         }
         let diffRes = GitCheckpointEngine.runGit(diffArgs, in: worktreePath)
-        if let endRef {
-            _ = GitCheckpointEngine.runGit(["update-ref", "-d", endRef], in: worktreePath)
-        }
         guard diffRes.status == 0 else {
             return .failure(NSError(domain: "AuthWorktree", code: 2, userInfo: [NSLocalizedDescriptionKey: diffRes.stderr]))
         }

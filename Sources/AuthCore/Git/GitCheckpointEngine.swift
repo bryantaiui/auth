@@ -266,11 +266,19 @@ enum GitCheckpointEngine {
         guard let root = repoRoot(for: repoPath) else { return [] }
         let nsRes = runGit(["diff", "--name-status", fromRef, toRef], in: root)
         guard nsRes.status == 0 else { return [] }
+        let limited = Array(parseNameStatus(nsRes.stdout).prefix(maxDiffFiles))
+        var specs: [String] = []
+        specs.reserveCapacity(limited.count * 2)
+        for entry in limited {
+            if entry.status != "A" { specs.append("\(fromRef):\(entry.path)") }
+            if entry.status != "D" { specs.append("\(toRef):\(entry.path)") }
+        }
+        let blobs = batchShowFiles(in: root, objectSpecs: specs)
         return buildDiffFiles(
             in: root,
-            entries: parseNameStatus(nsRes.stdout),
-            oldContent: { path in showFile(in: root, ref: fromRef, path: path) },
-            newContent: { path in showFile(in: root, ref: toRef, path: path) }
+            entries: limited,
+            oldContent: { path in blobs["\(fromRef):\(path)"] },
+            newContent: { path in blobs["\(toRef):\(path)"] }
         )
     }
 
@@ -293,10 +301,13 @@ enum GitCheckpointEngine {
             }
         }
 
+        let limited = Array(entries.prefix(maxDiffFiles))
+        let specs = limited.compactMap { $0.status == "A" ? nil : "\(againstRef):\($0.path)" }
+        let blobs = batchShowFiles(in: root, objectSpecs: specs)
         return buildDiffFiles(
             in: root,
-            entries: entries,
-            oldContent: { path in showFile(in: root, ref: againstRef, path: path) },
+            entries: limited,
+            oldContent: { path in blobs["\(againstRef):\(path)"] },
             newContent: { path in readDiskFile(in: root, path: path) }
         )
     }
@@ -343,10 +354,39 @@ enum GitCheckpointEngine {
         return out
     }
 
-    private static func showFile(in root: String, ref: String, path: String) -> Data? {
-        let res = runGit(["show", "\(ref):\(path)"], in: root)
-        guard res.status == 0 else { return nil }
-        return res.stdoutData
+    /// Reads all requested `<ref>:<path>` blobs in a single `git cat-file --batch` invocation.
+    private static func batchShowFiles(in root: String, objectSpecs: [String]) -> [String: Data] {
+        guard !objectSpecs.isEmpty else { return [:] }
+        let stdinStr = objectSpecs.joined(separator: "\n") + "\n"
+        let res = runGit(["cat-file", "--batch"], in: root, stdinData: Data(stdinStr.utf8))
+        guard res.status == 0 else { return [:] }
+
+        let data = res.stdoutData
+        var out: [String: Data] = [:]
+        out.reserveCapacity(objectSpecs.count)
+        var pos = data.startIndex
+        for spec in objectSpecs {
+            guard pos < data.endIndex,
+                  let nl = data[pos...].firstIndex(of: 0x0A) else { break }
+            let header = String(decoding: data[pos..<nl], as: UTF8.self)
+            pos = data.index(after: nl)
+            if header.hasSuffix(" missing") {
+                continue
+            }
+            guard let sizeStr = header.split(separator: " ").last,
+                  let size = Int(sizeStr),
+                  size >= 0 else { break }
+            let avail = data.distance(from: pos, to: data.endIndex)
+            let readCount = min(size, avail)
+            let blobEnd = data.index(pos, offsetBy: readCount)
+            let capEnd = data.index(pos, offsetBy: min(readCount, maxFileBytes + 1))
+            out[spec] = Data(data[pos..<capEnd])
+            pos = blobEnd
+            if pos < data.endIndex && data[pos] == 0x0A {
+                pos = data.index(after: pos)
+            }
+        }
+        return out
     }
 
     private static func readDiskFile(in root: String, path: String) -> Data? {
@@ -403,5 +443,52 @@ enum GitCheckpointEngine {
             }
         }
         return (adds, dels)
+    }
+}
+
+extension GitCheckpointEngine {
+    enum FileUndoResult: Sendable { case restored, changedSinceTurn, unavailable }
+
+    static func undoFile(in workspace: String, path: String, before: String, after: String) -> FileUndoResult {
+        let components = path.split(separator: "/", omittingEmptySubsequences: false)
+        guard let root = repoRoot(for: workspace), !components.isEmpty,
+              components.allSatisfy({ !$0.isEmpty && $0 != "." && $0 != ".." && $0.lowercased() != ".git" }),
+              before.hasPrefix("refs/auth/checkpoints/"), after.hasPrefix("refs/auth/checkpoints/") else { return .unavailable }
+        let rootURL = URL(fileURLWithPath: root, isDirectory: true).resolvingSymlinksInPath()
+        let target = rootURL.appendingPathComponent(path)
+        guard target.resolvingSymlinksInPath().path == target.path,
+              runGit(["check-ignore", "-q", "--", path], in: root).status == 1 else { return .unavailable }
+        let temp = FileManager.default.temporaryDirectory.appendingPathComponent("auth-file-undo-\(UUID())", isDirectory: true)
+        do { try FileManager.default.createDirectory(at: temp, withIntermediateDirectories: false) } catch { return .unavailable }
+        defer { try? FileManager.default.removeItem(at: temp) }
+        let env = ["GIT_INDEX_FILE": temp.appendingPathComponent("index").path]
+
+        func matchesAfter() -> Bool {
+            for command in [
+                ["read-tree", after],
+                ["--literal-pathspecs", "add", "-A", "--", path],
+                ["--literal-pathspecs", "diff", "--cached", "--quiet", after, "--", path]
+            ] {
+                let outcome = runGit(command, in: root, extraEnv: env)
+                // An already absent deleted file is not in the temporary index.
+                if command.contains("add"), outcome.status != 0,
+                   !FileManager.default.fileExists(atPath: target.path),
+                   runGit(["cat-file", "-e", "\(after):\(path)"], in: root).status != 0 { continue }
+                guard outcome.status == 0 else { return false }
+            }
+            return true
+        }
+
+        let patch = runGit(["--literal-pathspecs", "diff", "--no-ext-diff", "--no-renames", "--binary",
+                            before, after, "--", path], in: root)
+        guard patch.status == 0, !patch.stdoutData.isEmpty else { return .unavailable }
+        guard matchesAfter() else { return .changedSinceTurn }
+        let patchURL = temp.appendingPathComponent("undo.patch")
+        do { try patch.stdoutData.write(to: patchURL, options: .atomic) } catch { return .unavailable }
+        guard runGit(["apply", "--reverse", "--check", patchURL.path], in: root).status == 0,
+              captureCheckpoint(in: root, refName: "refs/auth/checkpoints/pre-file-undo-\(UUID())",
+                                message: "Auth backup before undoing \(path)") != nil else { return .unavailable }
+        guard matchesAfter() else { return .changedSinceTurn }
+        return runGit(["apply", "--reverse", patchURL.path], in: root).status == 0 ? .restored : .unavailable
     }
 }

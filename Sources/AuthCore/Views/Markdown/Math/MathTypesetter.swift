@@ -41,7 +41,7 @@ enum MathTypesetter {
         let desc = max(1, box.descent + padY)
         let h = max(2, ceil(asc + desc))
 
-        let scale: CGFloat = 2.0
+        let scale: CGFloat = 3.0
         let rep = NSBitmapImageRep(
             bitmapDataPlanes: nil, pixelsWide: Int(w * scale), pixelsHigh: Int(h * scale),
             bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false,
@@ -64,7 +64,26 @@ enum MathTypesetter {
 
     // MARK: Font Resolution (STIX Two Math + STIX Two Text)
 
+    private static let fontLock = NSLock()
+    nonisolated(unsafe) private static var ctFontCache: [UInt64: CTFont] = [:]
+
     private static func ctFont(style: MathFontStyle, size: CGFloat, preferMath: Bool = false) -> CTFont {
+        let styleTag: UInt64 = {
+            if preferMath { return 10 }
+            switch style {
+            case .italic: return 1
+            case .bold: return 2
+            case .upright, .text: return 3
+            }
+        }()
+        let key = (UInt64(bitPattern: Int64((size * 20).rounded())) << 8) | styleTag
+        fontLock.lock()
+        if let cached = ctFontCache[key] {
+            fontLock.unlock()
+            return cached
+        }
+        fontLock.unlock()
+
         let names: [String] = {
             if preferMath { return ["STIXTwoMath-Regular", "STIXGeneral", "TimesNewRomanPSMT"] }
             switch style {
@@ -73,13 +92,19 @@ enum MathTypesetter {
             case .upright, .text: return ["STIXTwoText", "STIXGeneral", "TimesNewRomanPSMT", "Georgia"]
             }
         }()
+        var resolved: CTFont?
         for name in names {
             let f = CTFontCreateWithName(name as CFString, size, nil)
             if (CTFontCopyPostScriptName(f) as String).lowercased().contains(name.split(separator: "-").first!.lowercased()) {
-                return f
+                resolved = f
+                break
             }
         }
-        return CTFontCreateWithName("STIXTwoMath-Regular" as CFString, size, nil)
+        let final = resolved ?? CTFontCreateWithName("STIXTwoMath-Regular" as CFString, size, nil)
+        fontLock.lock()
+        ctFontCache[key] = final
+        fontLock.unlock()
+        return final
     }
 
     // MARK: Box Model Layout

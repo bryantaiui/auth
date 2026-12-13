@@ -3,15 +3,21 @@ import SwiftUI
 
 /// Glass pill floating 10pt above the selected card (screen space, so it stays crisp at any zoom):
 /// 8 color swatches (⌥-click tints the whole branch) + branch-tint, reset size, open page and delete.
-struct CardFloatingToolbar: View {
-    @EnvironmentObject var controller: WorkspaceController
-    @EnvironmentObject var session: WindowSession
+struct CardFloatingToolbar: View, Equatable {
+    let controller: WorkspaceController
+    let session: WindowSession
     let block: BlockNode
     let hasChildren: Bool
     @State private var showPlanPopover = false
 
+    static func == (lhs: CardFloatingToolbar, rhs: CardFloatingToolbar) -> Bool {
+        lhs.block == rhs.block && lhs.hasChildren == rhs.hasChildren
+    }
+
     var body: some View {
-        let planSteps = block.status.isActive ? [] : PlanExtractor.extractSteps(from: block.responseMarkdown)
+        let planSteps = block.status.isActive
+            ? []
+            : PlanExtractor.cachedSteps(for: block.id, updatedAt: block.updatedAt, markdown: block.responseMarkdown)
         HStack(spacing: 5) {
             ForEach(CardColor.allCases) { c in
                 SwatchDot(color: c, isCurrent: block.cardColor == c) {
@@ -53,21 +59,24 @@ struct CardFloatingToolbar: View {
                 session.citeBlock(block.id)
             }
             if !block.status.isActive {
-                let targetAgent = block.agent.opposite
-                Button {
-                    if NSEvent.modifierFlags.contains(.option) {
-                        session.quickAgentHandoff(from: block.id)
-                    } else {
-                        session.prepareAgentHandoff(from: block.id)
+                Menu {
+                    ForEach(AgentProvider.allCases.filter { $0 != block.agent }) { target in
+                        Button(target.displayName) { session.prepareAgentHandoff(from: block.id, to: target) }
+                    }
+                    Divider()
+                    Menu("Run Immediately") {
+                        ForEach(AgentProvider.allCases.filter { $0 != block.agent }) { target in
+                            Button(target.displayName) { session.quickAgentHandoff(from: block.id, to: target) }
+                        }
                     }
                 } label: {
-                    AgentIconView(provider: targetAgent, size: 13)
-                        .frame(width: 24, height: 24)
-                        .background(Circle().fill(Theme.popoverHover.opacity(0.6)))
-                        .contentShape(Circle())
+                    Image(systemName: "arrow.triangle.2.circlepath")
+                        .font(Theme.font(12)).frame(width: 24, height: 24)
                 }
-                .buttonStyle(.plain)
-                .help("Switch to \(targetAgent.displayName) & Continue (⌥-click: instant handoff)")
+                .menuStyle(.borderlessButton)
+                .menuIndicator(.hidden)
+                .fixedSize()
+                .help("Continue with another agent")
             }
             ToolbarIcon(icon: "arrow.up.right", help: "Draw Visual Arrow to Another Card") {
                 session.connectingFromBlockId = block.id
@@ -77,7 +86,7 @@ struct CardFloatingToolbar: View {
         }
         .padding(.horizontal, 9)
         .frame(height: 32)
-        .background(Capsule().fill(.regularMaterial))
+        .background(Capsule().fill(Theme.popoverBackground.opacity(0.94)))
         .overlay(Capsule().strokeBorder(Theme.cardBorder))
         .shadow(color: .black.opacity(0.16), radius: 8, y: 3)
         .fixedSize()

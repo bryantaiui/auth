@@ -98,8 +98,32 @@ final class UsageTracker: ObservableObject {
     init(store: CanvasStore, loadImmediately: Bool = true) {
         self.store = store
         if loadImmediately {
-            loadFromDiskOrBackfill()
+            loadFromDiskOrBackfillAsync()
             loadLocalClaudeCLIStats()
+        }
+    }
+
+    func loadFromDiskOrBackfillAsync() {
+        let url = usageURL
+        ioQueue.async { [weak self] in
+            if FileManager.default.fileExists(atPath: url.path),
+               let data = try? Data(contentsOf: url),
+               let decoded = try? CanvasStore.makeDecoder().decode([UsageEvent].self, from: data) {
+                let trimmed = Array(decoded.suffix(Self.maxStoredEvents))
+                DispatchQueue.main.async {
+                    MainActor.assumeIsolated {
+                        guard let self else { return }
+                        if self.events.isEmpty {
+                            self.events = trimmed
+                            self.rebuildIndex()
+                        }
+                    }
+                }
+            } else {
+                DispatchQueue.main.async {
+                    MainActor.assumeIsolated { self?.backfillFromStoreAsync() }
+                }
+            }
         }
     }
 
@@ -313,7 +337,7 @@ final class UsageTracker: ObservableObject {
             MainActor.assumeIsolated { self?.saveNow() }
         }
         saveWork = work
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.5, execute: work)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 5.0, execute: work)
     }
 
     func saveNow(wait: Bool = false) {
@@ -343,7 +367,7 @@ final class UsageTracker: ObservableObject {
             for url in files where url.pathExtension == "json" {
                 guard let data = try? Data(contentsOf: url),
                       let doc = try? decoder.decode(CanvasDocument.self, from: data) else { continue }
-                for b in doc.blocks where !b.status.isActive && (!b.responseMarkdown.isEmpty || !b.thinkingText.isEmpty || b.tokenUsed != nil) {
+                for b in doc.blocks where b.isImportedCodexHistory != true && !b.status.isActive && (!b.responseMarkdown.isEmpty || !b.thinkingText.isEmpty || b.tokenUsed != nil) {
                     let est = max(1, (b.promptText.count + b.responseMarkdown.count + b.thinkingText.count) / 4)
                     let reported = b.tokenUsed
                     discovered.append(UsageEvent(

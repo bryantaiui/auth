@@ -54,6 +54,35 @@ struct PlanStep: Identifiable, Equatable, Sendable {
 enum PlanExtractor {
     static let maxSteps = 24
 
+    private final class CacheEntry: NSObject {
+        let updatedAt: Date
+        let count: Int
+        let steps: [PlanStep]
+        init(updatedAt: Date, count: Int, steps: [PlanStep]) {
+            self.updatedAt = updatedAt
+            self.count = count
+            self.steps = steps
+        }
+    }
+
+    private static let stepCache: NSCache<NSUUID, CacheEntry> = {
+        let c = NSCache<NSUUID, CacheEntry>()
+        c.countLimit = 128
+        return c
+    }()
+
+    static func cachedSteps(for blockId: UUID, updatedAt: Date, markdown: String) -> [PlanStep] {
+        let key = blockId as NSUUID
+        if let hit = stepCache.object(forKey: key),
+           hit.updatedAt == updatedAt,
+           hit.count == markdown.utf8.count {
+            return hit.steps
+        }
+        let steps = extractSteps(from: markdown)
+        stepCache.setObject(CacheEntry(updatedAt: updatedAt, count: markdown.utf8.count, steps: steps), forKey: key)
+        return steps
+    }
+
     static func extractSteps(from markdown: String) -> [PlanStep] {
         let lines = markdown.components(separatedBy: .newlines)
         var steps: [PlanStep] = []

@@ -60,6 +60,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { true }
 
     func applicationWillTerminate(_ notification: Notification) {
+        if let monitor = keyMonitor {
+            NSEvent.removeMonitor(monitor)
+            keyMonitor = nil
+        }
+        if let obs = activeObserver {
+            NotificationCenter.default.removeObserver(obs)
+            activeObserver = nil
+        }
         guard !didShutdown else { return }
         didShutdown = true
         controller?.shutdown()
@@ -133,14 +141,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
     }
 
     func windowWillClose(_ notification: Notification) {
-        guard let w = notification.object as? NSWindow, let idx = windowEntries.firstIndex(where: { $0.window === w }) else { return }
+        guard let w = notification.object as? NSWindow else { return }
+        if w === settingsWindow {
+            settingsWindow?.contentView = nil
+            settingsWindow?.delegate = nil
+            settingsWindow = nil
+            return
+        }
+        guard let idx = windowEntries.firstIndex(where: { $0.window === w }) else { return }
         let e = windowEntries.remove(at: idx)
         e.session.commitCameraToDocument()
+        e.session.closePalette()
         e.session.closeSplit()
         if let id = e.session.activeCanvasId { controller.saveNow(id) }
         // Closing a window (not quitting) ends its shell; quitting is handled by `shutdown()`.
         if !windowEntries.isEmpty, e.session.hasTerminal { e.session.terminal.terminate(wait: false) }
         if controller.focusedSession === e.session { controller.focusedSession = windowEntries.last?.session }
+        e.window.contentView = nil
+        e.window.delegate = nil
         updateOcclusionState()
     }
 
@@ -151,6 +169,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
     private func updateOcclusionState() {
         let anyVisible = windowEntries.contains { $0.window.occlusionState.contains(.visible) }
         controller?.isAppOccluded = !windowEntries.isEmpty && !anyVisible
+        controller?.resourceMonitor.setOccluded(controller?.isAppOccluded ?? false)
     }
 
     @objc func showSettings(_ sender: Any?) {
@@ -159,6 +178,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
                              styleMask: [.titled, .closable, .resizable], backing: .buffered, defer: false)
             w.title = "Auth Settings"
             w.isReleasedWhenClosed = false
+            w.delegate = self
             w.contentView = NSHostingView(rootView: SettingsView()
                 .environmentObject(controller)
                 .environmentObject(controller.agents)

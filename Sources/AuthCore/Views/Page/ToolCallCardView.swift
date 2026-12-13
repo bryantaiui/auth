@@ -4,6 +4,7 @@ import SwiftUI
 struct ToolCallCardView: View {
     let tool: ToolCallRecord
     var workspace: String?
+    @Environment(\.inspectMarkdownFile) private var inspectFile
     @State private var expanded = false
     @State private var showAllOutput = false
 
@@ -17,10 +18,13 @@ struct ToolCallCardView: View {
                     if !tool.locations.isEmpty {
                         VStack(alignment: .leading, spacing: 3) {
                             ForEach(tool.locations, id: \.self) { loc in
-                                Label(display(loc), systemImage: "doc")
-                                    .font(.system(size: 11.5, design: .monospaced))
-                                    .foregroundStyle(Theme.textSecondary)
-                                    .lineLimit(1).truncationMode(.middle)
+                                if let inspectFile {
+                                    Button { inspectFile(loc, nil) } label: {
+                                        Label(display(loc), systemImage: "doc").lineLimit(1).truncationMode(.middle)
+                                    }.buttonStyle(.link)
+                                } else {
+                                    Label(display(loc), systemImage: "doc").lineLimit(1).truncationMode(.middle)
+                                }
                             }
                         }
                     }
@@ -131,51 +135,48 @@ struct DiffView: View {
     let displayPath: String
     var onCommentLine: ((Int, String) -> Void)? = nil
     @State private var showAll = false
-    @State private var hoveredLineId: Int? = nil
 
     enum Kind { case context, added, removed, gap }
     struct Line: Identifiable { let id: Int; let kind: Kind; let text: String }
 
+    private final class DiffCacheEntry: NSObject {
+        let lines: [Line]
+        let added: Int
+        let removed: Int
+        init(lines: [Line], added: Int, removed: Int) {
+            self.lines = lines
+            self.added = added
+            self.removed = removed
+        }
+    }
+
+    private static let diffCache: NSCache<NSString, DiffCacheEntry> = {
+        let c = NSCache<NSString, DiffCacheEntry>()
+        c.countLimit = 64
+        return c
+    }()
+
     var body: some View {
-        let all = Self.lines(old: diff.oldText ?? "", new: diff.newText, isNewFile: diff.oldText == nil)
+        let computed = Self.cachedDiff(old: diff.oldText ?? "", new: diff.newText, isNewFile: diff.oldText == nil)
+        let all = computed.lines
         let limit = 300
         let shown = showAll ? all : Array(all.prefix(limit))
-        let added = all.filter { $0.kind == .added }.count
-        let removed = all.filter { $0.kind == .removed }.count
         VStack(alignment: .leading, spacing: 0) {
             HStack(spacing: 8) {
                 Image(systemName: diff.oldText == nil ? "doc.badge.plus" : "doc.badge.ellipsis").font(.system(size: 11))
                 Text(displayPath).font(.system(size: 11.5, weight: .medium, design: .monospaced)).lineLimit(1).truncationMode(.middle)
                 Spacer()
-                Text("+\(added)").font(.system(size: 11, weight: .semibold, design: .monospaced)).foregroundStyle(Theme.success)
-                Text("−\(removed)").font(.system(size: 11, weight: .semibold, design: .monospaced)).foregroundStyle(Theme.danger)
+                Text("+\(computed.added)").font(.system(size: 11, weight: .semibold, design: .monospaced)).foregroundStyle(Theme.success)
+                Text("−\(computed.removed)").font(.system(size: 11, weight: .semibold, design: .monospaced)).foregroundStyle(Theme.danger)
             }
             .foregroundStyle(Theme.textSecondary)
             .padding(.horizontal, 10).padding(.vertical, 6)
             .background(Theme.subtleFill)
 
-            VStack(alignment: .leading, spacing: 0) {
+            LazyVStack(alignment: .leading, spacing: 0) {
                 ForEach(shown) { line in
-                    HStack(alignment: .top, spacing: 6) {
-                        if let onCommentLine, line.kind != .gap {
-                            Button { onCommentLine(line.id + 1, line.text) } label: {
-                                Image(systemName: "plus.bubble")
-                                    .font(.system(size: 9.5, weight: .semibold))
-                                    .foregroundStyle(hoveredLineId == line.id ? Theme.accent : .clear)
-                                    .frame(width: 14, height: 14)
-                            }
-                            .buttonStyle(.plain)
-                            .help("Add inline review comment to composer")
-                        }
-                        Text(prefix(line.kind)).foregroundStyle(color(line.kind)).frame(width: 10, alignment: .leading)
-                        Text(line.text.isEmpty ? " " : line.text)
-                            .foregroundStyle(line.kind == .gap ? Theme.textTertiary : Theme.textPrimary)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                    }
-                    .font(.system(size: 11.5, design: .monospaced))
-                    .padding(.horizontal, 10).padding(.vertical, 1)
-                    .background(background(line.kind))
-                    .onHover { isIn in hoveredLineId = isIn ? line.id : (hoveredLineId == line.id ? nil : hoveredLineId) }
+                    DiffLineRow(line: line, onCommentLine: onCommentLine)
+                        .equatable()
                 }
             }
             .textSelection(.enabled)
@@ -189,18 +190,76 @@ struct DiffView: View {
         .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).strokeBorder(Theme.cardBorder))
     }
 
-    private func prefix(_ k: Kind) -> String {
-        switch k { case .added: return "+"; case .removed: return "−"; case .gap: return "⋯"; case .context: return " " }
+    private struct DiffLineRow: View, Equatable {
+        let line: Line
+        let onCommentLine: ((Int, String) -> Void)?
+        @State private var hovering = false
+
+        static func == (lhs: DiffLineRow, rhs: DiffLineRow) -> Bool {
+            lhs.line.id == rhs.line.id && lhs.line.kind == rhs.line.kind && lhs.line.text == rhs.line.text
+                && (lhs.onCommentLine != nil) == (rhs.onCommentLine != nil)
+        }
+
+        var body: some View {
+            HStack(alignment: .top, spacing: 6) {
+                if let onCommentLine, line.kind != .gap {
+                    Button { onCommentLine(line.id + 1, line.text) } label: {
+                        Image(systemName: "plus.bubble")
+                            .font(.system(size: 9.5, weight: .semibold))
+                            .foregroundStyle(hovering ? Theme.accent : .clear)
+                            .frame(width: 14, height: 14)
+                    }
+                    .buttonStyle(.plain)
+                    .help("Add inline review comment to composer")
+                }
+                Text(Self.prefix(line.kind)).foregroundStyle(Self.color(line.kind)).frame(width: 10, alignment: .leading)
+                Text(line.text.isEmpty ? " " : line.text)
+                    .foregroundStyle(line.kind == .gap ? Theme.textTertiary : Theme.textPrimary)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            .font(.system(size: 11.5, design: .monospaced))
+            .padding(.horizontal, 10).padding(.vertical, 1)
+            .background(Self.background(line.kind))
+            .onHover { hovering = $0 }
+        }
+
+        private static func prefix(_ k: Kind) -> String {
+            switch k { case .added: return "+"; case .removed: return "−"; case .gap: return "⋯"; case .context: return " " }
+        }
+        private static func color(_ k: Kind) -> Color {
+            switch k { case .added: return Theme.success; case .removed: return Theme.danger; default: return Theme.textTertiary }
+        }
+        private static func background(_ k: Kind) -> Color {
+            switch k { case .added: return Theme.diffAdded; case .removed: return Theme.diffRemoved; default: return .clear }
+        }
     }
-    private func color(_ k: Kind) -> Color {
-        switch k { case .added: return Theme.success; case .removed: return Theme.danger; default: return Theme.textTertiary }
+
+    private static func fnv1a(_ s: String) -> UInt64 {
+        var h: UInt64 = 0xcbf29ce484222325
+        for b in s.utf8 { h ^= UInt64(b); h &*= 0x100000001b3 }
+        return h
     }
-    private func background(_ k: Kind) -> Color {
-        switch k { case .added: return Theme.diffAdded; case .removed: return Theme.diffRemoved; default: return .clear }
+
+    private static func cachedDiff(old: String, new: String, isNewFile: Bool, context: Int = 3) -> DiffCacheEntry {
+        let key = "\(old.utf8.count):\(fnv1a(old)):\(new.utf8.count):\(fnv1a(new)):\(isNewFile ? 1 : 0):\(context)" as NSString
+        if let hit = diffCache.object(forKey: key) { return hit }
+        let out = computeLines(old: old, new: new, isNewFile: isNewFile, context: context)
+        var added = 0, removed = 0
+        for line in out {
+            if line.kind == .added { added += 1 }
+            else if line.kind == .removed { removed += 1 }
+        }
+        let entry = DiffCacheEntry(lines: out, added: added, removed: removed)
+        diffCache.setObject(entry, forKey: key)
+        return entry
     }
 
     /// Myers diff (stdlib `CollectionDifference`) merged into unified order, unchanged runs collapsed.
     static func lines(old: String, new: String, isNewFile: Bool, context: Int = 3) -> [Line] {
+        cachedDiff(old: old, new: new, isNewFile: isNewFile, context: context).lines
+    }
+
+    private static func computeLines(old: String, new: String, isNewFile: Bool, context: Int) -> [Line] {
         let a = old.isEmpty && isNewFile ? [] : old.components(separatedBy: "\n")
         let b = new.components(separatedBy: "\n")
         let difference = b.difference(from: a)

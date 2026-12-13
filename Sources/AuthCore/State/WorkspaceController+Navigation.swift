@@ -363,10 +363,9 @@ extension WindowSession {
     }
 
     func scheduleViewportSave() {
-        // The viewport is merged into the document at save time (see `WorkspaceController.saveNow`),
-        // so panning never publishes a document change per frame.
+        // Persist viewport on a debounced background save without mutating `@Published documents`.
         guard let id = activeCanvasId else { return }
-        controller.scheduleSave(id)
+        controller.scheduleViewportPersist(id)
     }
 
     // MARK: Page mode
@@ -427,8 +426,10 @@ extension WindowSession {
     }
 
     /// Follow-up from inside a page: spawn the child outward and glide into it.
-    func submitFollowUp(from parentId: UUID, text: String, agent: AgentProvider, model: String?, effort: String?) {
-        guard let child = submitPrompt(text, parentId: parentId, agent: agent, model: model, effort: effort) else { return }
+    func submitFollowUp(from parentId: UUID, text: String, agent: AgentProvider, model: String?, effort: String?,
+                      useAuto: Bool = false, routingText: String? = nil) {
+        guard let child = submitPrompt(text, parentId: parentId, agent: agent, model: model, effort: effort,
+                                        useAuto: useAuto, routingText: routingText) else { return }
         navigatePage(to: child, forward: true)
     }
 
@@ -460,9 +461,10 @@ extension WindowSession {
 
     /// 1-click cross-agent handoff: pre-selects the opposite agent on the active composer while
     /// preserving the parent card selection so `<active_branch_lineage>` + `<tool_summary>` travel automatically.
-    func prepareAgentHandoff(from blockId: UUID) {
+    func prepareAgentHandoff(from blockId: UUID, to provider: AgentProvider? = nil) {
         guard let block = activeCanvas?.block(blockId), !block.status.isActive else { return }
-        let target = block.agent.opposite
+        let target = provider ?? block.agent.opposite
+        guard target != block.agent else { return }
         if !isPageMode {
             focusedSelectionContextIds.removeAll()
             select(blockId)
@@ -474,13 +476,13 @@ extension WindowSession {
     }
 
     /// Instant 1-click cross-agent review/implementation child card (`⌥`-click).
-    func quickAgentHandoff(from blockId: UUID) {
+    func quickAgentHandoff(from blockId: UUID, to provider: AgentProvider? = nil) {
         guard let block = activeCanvas?.block(blockId), !block.status.isActive else { return }
-        let target = block.agent.opposite
+        let target = provider ?? block.agent.opposite
+        guard target != block.agent else { return }
         let prompt = target == .claude
-            ? "Review the work, file diffs, and tool outputs from Antigravity above. Identify any bugs, edge cases, or improvements."
-            : "Continue from Claude's analysis above and implement the concrete changes in the workspace."
-        setCanvasDefaultAgent(target)
+            ? "Review the work, file diffs, and tool outputs from \(block.agent.displayName) above. Identify any bugs, edge cases, or improvements."
+            : "Continue from \(block.agent.displayName)'s analysis above and implement the concrete changes in the workspace."
         let model = controller.defaultModel(for: target)
         let effort = controller.defaultEffort(for: target)
         if isPageMode {
@@ -491,8 +493,10 @@ extension WindowSession {
     }
 
     /// Root prompt from the empty-canvas composer: create the root and open its page as it streams.
-    func submitRoot(text: String, agent: AgentProvider, model: String?, effort: String?) {
-        guard let id = submitPrompt(text, parentId: nil, agent: agent, model: model, effort: effort) else { return }
+    func submitRoot(text: String, agent: AgentProvider, model: String?, effort: String?,
+                      useAuto: Bool = false, routingText: String? = nil) {
+        guard let id = submitPrompt(text, parentId: nil, agent: agent, model: model, effort: effort,
+                                        useAuto: useAuto, routingText: routingText) else { return }
         if let b = activeCanvas?.block(id), activeCanvas?.blocks.count == 1, !isEmbedded {
             camera.viewport = TreeLayoutEngine.center(on: b, in: camera.viewSize, scale: 1.0, heights: camera.cardHeights)
             scheduleViewportSave()

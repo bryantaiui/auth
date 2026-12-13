@@ -57,6 +57,10 @@ struct MultiSelectFloatingToolbar: View {
                 }
             }
 
+            MultiToolbarIcon(icon: "rectangle.split.2x1", help: "Focus Selected Cards") {
+                session.focusSelected()
+            }
+
             // Ask AI About Selection
             MultiToolbarIcon(icon: "sparkles", help: "Ask AI About Selected Cards") {
                 session.focusedSelectionContextIds = selectedIds
@@ -104,7 +108,7 @@ struct MultiSelectFloatingToolbar: View {
         }
         .padding(.horizontal, 10)
         .frame(height: 34)
-        .background(Capsule().fill(.regularMaterial))
+        .background(Capsule().fill(Theme.popoverBackground.opacity(0.94)))
         .overlay(Capsule().strokeBorder(Theme.cardBorder))
         .shadow(color: .black.opacity(0.18), radius: 10, y: 4)
         .fixedSize()

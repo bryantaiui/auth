@@ -151,32 +151,35 @@ struct RightChatPane: View {
             return selected == nil ? "Message this canvas…" : "Reply to the selected card…"
         }()
         let actionTitle = focusedCount > 0 ? "Ask" : (selected == nil ? "Send" : "Reply")
-        return PromptComposerView(
-            placeholder: placeholder,
-            isStreaming: isStreaming,
-            actionTitle: actionTitle,
-            actionIcon: "arrow.up",
-            initialAgent: selected?.agent ?? session.composerAgent,
-            compact: true,
-            autofocus: true,
-            syncWithCanvasAgent: true,
-            respondsToFocusShortcut: session.isChatDockedVisible && !session.isPageMode,
-            externalText: $session.composerDraftText,
-            dockToggleTitle: "Bottom",
-            dockToggleIcon: "dock.arrow.down.rectangle",
-            dockToggleHelp: "Return chat to bottom bar (⌘L)",
-            onToggleDock: { session.setChatDockMode(.bottomPill) },
-            onSubmitBoth: { text in
-                _ = session.submitDualPrompt(text, parentId: selected?.id)
-            },
-            onSubmit: { text, agent, model, effort in
-                if let id = session.submitPrompt(text, parentId: selected?.id, agent: agent, model: model, effort: effort),
-                   !session.isPageMode {
-                    session.centerOn(id, animated: true)
-                }
-            },
-            onStop: { if let selected { session.stopBlock(selected.id) } }
-        )
+        return ObservedComposerDraft(draft: session.composerDraft) { textBinding in
+            PromptComposerView(
+                placeholder: placeholder,
+                isStreaming: isStreaming,
+                actionTitle: actionTitle,
+                actionIcon: "arrow.up",
+                initialAgent: selected?.agent ?? session.composerAgent,
+                compact: true,
+                autofocus: true,
+                routingParentId: selected?.id,
+                respondsToFocusShortcut: session.isChatDockedVisible && !session.isPageMode,
+                externalText: textBinding,
+                dockToggleTitle: "Bottom",
+                dockToggleIcon: "dock.arrow.down.rectangle",
+                dockToggleHelp: "Return chat to bottom bar (⌘L)",
+                onToggleDock: { session.setChatDockMode(.bottomPill) },
+                onSubmitBoth: { text in
+                    _ = session.submitDualPrompt(text, parentId: selected?.id)
+                },
+                onSubmit: { text, choice, raw in
+                    if let id = session.submitPrompt(text, parentId: selected?.id, agent: choice?.provider ?? session.composerAgent, model: choice?.model, effort: choice?.effort,
+                                               useAuto: choice == nil, routingText: raw),
+                       !session.isPageMode {
+                        session.centerOn(id, animated: true)
+                    }
+                },
+                onStop: { if let selected { session.stopBlock(selected.id) } }
+            )
+        }
         .padding(10)
     }
 }
@@ -202,11 +205,11 @@ struct ChatMessageView: View {
             }
             HStack(spacing: 6) {
                 AgentIconView(provider: block.agent, size: 13)
-                Text(block.agent.displayName).font(Theme.font(11, weight: .semibold)).foregroundStyle(Theme.agentColor(block.agent))
+                Text(block.autoIntent == nil ? block.agent.displayName : "Auto · \(block.agent.displayName)").font(Theme.font(11, weight: .semibold)).foregroundStyle(Theme.agentColor(block.agent))
                 if let m = block.modelName ?? block.modelId {
                     Text(m).font(Theme.font(10.5)).foregroundStyle(Theme.textTertiary).lineLimit(1)
                 }
-                StatusIndicator(status: block.status)
+                StatusIndicator(status: block.status, isOccluded: controller.isAppOccluded)
                 Spacer(minLength: 4)
                 Button { session.locate(block.id) } label: {
                     Label("Locate", systemImage: "scope").font(.system(size: 10.5, weight: .medium))
@@ -226,6 +229,7 @@ struct ChatMessageView: View {
             } else {
                 MarkdownContentView(markdown: block.responseMarkdown, bodySize: 13, selectable: true,
                                     workspace: session.activeCanvas?.workspacePath)
+                    .equatable()
             }
             if !block.toolCalls.isEmpty || !block.touchedFiles.isEmpty {
                 HStack(spacing: 6) {
@@ -269,7 +273,8 @@ private struct LiveStreamingChatBody: View {
                     .foregroundStyle(Theme.textTertiary)
             } else {
                 MarkdownContentView(markdown: buffer.responseMarkdown, bodySize: 13, selectable: true,
-                                    workspace: workspace)
+                                    workspace: workspace, isStreaming: true)
+                    .equatable()
             }
             if buffer.isStalled {
                 StallWarningBanner(seconds: buffer.stalledSeconds, onRestart: onRestart)

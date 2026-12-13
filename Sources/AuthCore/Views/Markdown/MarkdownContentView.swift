@@ -3,26 +3,54 @@ import SwiftUI
 
 /// Eye-friendly native renderer for `MarkdownParser` output.
 struct MarkdownContentView: View, Equatable {
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.inspectMarkdownFile) private var inspectFile
     let markdown: String
     var bodySize: CGFloat = Theme.bodySize
     var selectable: Bool = true
+    var allowHorizontalScroll: Bool = true
     /// Attached workspace folder (resolves file-path chips).
     var workspace: String? = nil
+    var isStreaming: Bool = false
 
     static func == (lhs: MarkdownContentView, rhs: MarkdownContentView) -> Bool {
         lhs.markdown == rhs.markdown && lhs.bodySize == rhs.bodySize
-            && lhs.selectable == rhs.selectable && lhs.workspace == rhs.workspace
+            && lhs.selectable == rhs.selectable
+            && lhs.allowHorizontalScroll == rhs.allowHorizontalScroll
+            && lhs.workspace == rhs.workspace
+            && lhs.isStreaming == rhs.isStreaming
     }
 
     var body: some View {
-        let blocks = MarkdownRenderCache.shared.parsedBlocks(for: markdown)
+        let blocks = isStreaming ? MarkdownParser.parse(markdown) : MarkdownRenderCache.shared.parsedBlocks(for: markdown)
+        let isDark = colorScheme == .dark
+        let indexVersion = workspace.map { WorkspaceFileIndex.shared.version(for: $0) } ?? 0
+        let lastIdx = blocks.count - 1
         VStack(alignment: .leading, spacing: 14) {
-            ForEach(Array(blocks.enumerated()), id: \.offset) { _, block in
-                MDBlockView(block: block, bodySize: bodySize, depth: 0, selectable: selectable, workspace: workspace)
+            ForEach(Array(blocks.enumerated()), id: \.offset) { idx, block in
+                MDBlockView(
+                    block: block,
+                    bodySize: bodySize,
+                    depth: 0,
+                    selectable: selectable,
+                    allowHorizontalScroll: allowHorizontalScroll,
+                    workspace: workspace,
+                    isDark: isDark,
+                    indexVersion: indexVersion,
+                    bypassCache: isStreaming && idx == lastIdx
+                )
+                .equatable()
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
-        .environment(\.openURL, RichInlineText.openURL)
+        .environment(\.openURL, OpenURLAction { url in
+            if url.isFileURL, let inspectFile, !NSEvent.modifierFlags.contains(.option) {
+                let line = url.fragment.flatMap { $0.hasPrefix("L") ? Int($0.dropFirst()) : nil }
+                inspectFile(url.path, line)
+                return .handled
+            }
+            return RichInlineText.handleOpenURL(url)
+        })
     }
 }
 
@@ -39,20 +67,22 @@ private extension View {
     }
 }
 
-struct MDBlockView: View {
-    @Environment(\.colorScheme) private var colorScheme
+struct MDBlockView: View, Equatable {
     let block: MDBlock
     let bodySize: CGFloat
     let depth: Int
     var selectable: Bool = true
+    var allowHorizontalScroll: Bool = true
     var workspace: String? = nil
-
-    private var isDark: Bool { colorScheme == .dark }
+    var isDark: Bool = true
+    var indexVersion: Int = 0
+    var bypassCache: Bool = false
 
     private func inline(_ text: String, size: CGFloat) -> Text {
-        let ver = workspace.map { WorkspaceFileIndex.shared.version(for: $0) } ?? 0
-        let attr = MarkdownRenderCache.shared.inlineAttributed(text, size: size, workspace: workspace,
-                                                              indexVersion: ver, isDark: isDark)
+        let attr = bypassCache
+            ? InlineMarkdown.renderUncached(text, size: size, workspace: workspace)
+            : MarkdownRenderCache.shared.inlineAttributed(text, size: size, workspace: workspace,
+                                                          indexVersion: indexVersion, isDark: isDark)
         return RichInlineText.text(attr, isDark: isDark, fontSize: size)
     }
 
@@ -75,17 +105,21 @@ struct MDBlockView: View {
                 .fixedSize(horizontal: false, vertical: true)
 
         case .mathBlock(let tex):
-            MathBlockView(tex: tex, bodySize: bodySize)
+            MathBlockView(tex: tex, bodySize: bodySize, allowHorizontalScroll: allowHorizontalScroll)
 
         case .code(let language, let code, let closed):
-            CodeBlockView(language: language, code: code, isLive: !closed, selectable: selectable)
+            CodeBlockView(language: language, code: code, isLive: !closed, selectable: selectable,
+                          allowHorizontalScroll: allowHorizontalScroll, bypassCache: bypassCache)
 
         case .quote(let inner):
             HStack(alignment: .top, spacing: 12) {
                 RoundedRectangle(cornerRadius: 1.5).fill(Theme.accent.opacity(0.45)).frame(width: 3)
                 VStack(alignment: .leading, spacing: 10) {
                     ForEach(Array(inner.enumerated()), id: \.offset) { _, b in
-                        MDBlockView(block: b, bodySize: bodySize, depth: depth, selectable: selectable, workspace: workspace)
+                        MDBlockView(block: b, bodySize: bodySize, depth: depth, selectable: selectable,
+                                    allowHorizontalScroll: allowHorizontalScroll, workspace: workspace,
+                                    isDark: isDark, indexVersion: indexVersion, bypassCache: bypassCache)
+                            .equatable()
                     }
                 }
                 .foregroundStyle(Theme.textSecondary)
@@ -93,7 +127,9 @@ struct MDBlockView: View {
             .fixedSize(horizontal: false, vertical: true)
 
         case .callout(let kind, let inner):
-            CalloutView(kind: kind, blocks: inner, bodySize: bodySize, depth: depth, selectable: selectable, workspace: workspace)
+            CalloutView(kind: kind, blocks: inner, bodySize: bodySize, depth: depth, selectable: selectable,
+                        allowHorizontalScroll: allowHorizontalScroll, workspace: workspace,
+                        isDark: isDark, indexVersion: indexVersion, bypassCache: bypassCache)
 
         case .list(let ordered, let start, let items):
             VStack(alignment: .leading, spacing: 6) {
@@ -103,7 +139,10 @@ struct MDBlockView: View {
                             .frame(minWidth: ordered ? 22 : 12, alignment: .trailing)
                         VStack(alignment: .leading, spacing: 6) {
                             ForEach(Array(item.blocks.enumerated()), id: \.offset) { _, b in
-                                MDBlockView(block: b, bodySize: bodySize, depth: depth + 1, selectable: selectable, workspace: workspace)
+                                MDBlockView(block: b, bodySize: bodySize, depth: depth + 1, selectable: selectable,
+                                            allowHorizontalScroll: allowHorizontalScroll, workspace: workspace,
+                                            isDark: isDark, indexVersion: indexVersion, bypassCache: bypassCache)
+                                    .equatable()
                             }
                         }
                     }
@@ -111,7 +150,9 @@ struct MDBlockView: View {
             }
 
         case .table(let header, let alignments, let rows):
-            TableBlockView(header: header, alignments: alignments, rows: rows, bodySize: bodySize, selectable: selectable, workspace: workspace)
+            TableBlockView(header: header, alignments: alignments, rows: rows, bodySize: bodySize,
+                           selectable: selectable, workspace: workspace, isDark: isDark,
+                           indexVersion: indexVersion, bypassCache: bypassCache)
 
         case .rule:
             Rectangle().fill(Theme.divider).frame(height: 1).padding(.vertical, 6)
@@ -151,12 +192,14 @@ struct CodeBlockView: View {
     let code: String
     var isLive = false
     var selectable = true
+    var allowHorizontalScroll = true
+    var bypassCache = false
     @State private var copied = false
     @State private var wrap = false
     @State private var hoveringCopy = false
 
     var body: some View {
-        let lines = code.isEmpty ? 0 : code.split(separator: "\n", omittingEmptySubsequences: false).count
+        let lines = code.isEmpty ? 0 : code.utf8.reduce(1) { $0 + ($1 == 10 ? 1 : 0) }
         let icon = FileTypeIcon.forLanguage(language)
         VStack(alignment: .leading, spacing: 0) {
             HStack(spacing: 7) {
@@ -216,7 +259,9 @@ struct CodeBlockView: View {
     }
 
     @ViewBuilder private var codeBody: some View {
-        let highlighted = MarkdownRenderCache.shared.highlightedCode(code, language: language)
+        let highlighted = bypassCache
+            ? SyntaxHighlighter.highlight(code, language: language)
+            : MarkdownRenderCache.shared.highlightedCode(code, language: language)
         let text = Text(code.isEmpty ? AttributedString(" ") : highlighted)
             .font(Theme.monoFont(12.5))
             .foregroundStyle(Theme.codePlain)
@@ -227,12 +272,18 @@ struct CodeBlockView: View {
                 .fixedSize(horizontal: false, vertical: true)
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .padding(12)
-        } else {
+        } else if allowHorizontalScroll {
             ScrollView(.horizontal, showsIndicators: true) {
                 text
                     .fixedSize(horizontal: true, vertical: true)
                     .padding(12)
             }
+        } else {
+            text
+                .fixedSize(horizontal: true, vertical: true)
+                .padding(12)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .clipped()
         }
     }
 }
@@ -244,7 +295,11 @@ struct CalloutView: View {
     let bodySize: CGFloat
     let depth: Int
     var selectable = true
+    var allowHorizontalScroll = true
     var workspace: String?
+    var isDark: Bool = true
+    var indexVersion: Int = 0
+    var bypassCache: Bool = false
 
     var body: some View {
         let color = Theme.calloutColor(kind)
@@ -256,7 +311,10 @@ struct CalloutView: View {
                     .tracking(0.4)
                     .foregroundStyle(color)
                 ForEach(Array(blocks.enumerated()), id: \.offset) { _, b in
-                    MDBlockView(block: b, bodySize: bodySize, depth: depth, selectable: selectable, workspace: workspace)
+                    MDBlockView(block: b, bodySize: bodySize, depth: depth, selectable: selectable,
+                                allowHorizontalScroll: allowHorizontalScroll, workspace: workspace,
+                                isDark: isDark, indexVersion: indexVersion, bypassCache: bypassCache)
+                        .equatable()
                 }
             }
             .padding(.horizontal, 14).padding(.vertical, 11)
@@ -269,13 +327,15 @@ struct CalloutView: View {
 }
 
 struct TableBlockView: View {
-    @Environment(\.colorScheme) private var colorScheme
     let header: [String]
     let alignments: [MDAlign]
     let rows: [[String]]
     let bodySize: CGFloat
     var selectable: Bool = true
     var workspace: String? = nil
+    var isDark: Bool = true
+    var indexVersion: Int = 0
+    var bypassCache: Bool = false
 
     var body: some View {
         Grid(alignment: .leading, horizontalSpacing: 0, verticalSpacing: 0) {
@@ -297,9 +357,11 @@ struct TableBlockView: View {
 
     private func cell(_ text: String, _ column: Int, bold: Bool) -> some View {
         let align = column < alignments.count ? alignments[column] : .left
-        let isDark = colorScheme == .dark
-        return RichInlineText.text(InlineMarkdown.render(text, size: bodySize - 1, workspace: workspace),
-                                   isDark: isDark, fontSize: bodySize - 1)
+        let attr = bypassCache
+            ? InlineMarkdown.renderUncached(text, size: bodySize - 1, workspace: workspace)
+            : MarkdownRenderCache.shared.inlineAttributed(text, size: bodySize - 1, workspace: workspace,
+                                                          indexVersion: indexVersion, isDark: isDark)
+        return RichInlineText.text(attr, isDark: isDark, fontSize: bodySize - 1)
             .font(.system(size: bodySize - 1, weight: bold ? .semibold : .regular))
             .foregroundStyle(Theme.textPrimary)
             .multilineTextAlignment(align == .right ? .trailing : (align == .center ? .center : .leading))

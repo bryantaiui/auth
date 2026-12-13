@@ -50,7 +50,11 @@ final class ACPClient: @unchecked Sendable {
     private let lock = NSLock()
     private var nextId = 0
     private var pending: [Int: CheckedContinuation<JSONValue, Error>] = [:]
+    private var timeoutWorks: [Int: DispatchWorkItem] = [:]
     private var exited = false
+    private let deltaLock = NSLock()
+    private var deltaBatch: (method: String, fields: [String: JSONValue], text: String)?
+    private var deltaTimer: UUID?
 
     init(provider: AgentProvider, transport: ACPTransport, callbackQueue: DispatchQueue = .main) {
         self.provider = provider
@@ -77,9 +81,9 @@ final class ACPClient: @unchecked Sendable {
 
     func request(_ method: String, _ params: JSONValue, timeout: TimeInterval? = nil) async throws -> JSONValue {
         let id = allocateId()
-        let message: JSONValue = ["jsonrpc": "2.0", "id": .int(id), "method": .string(method), "params": params]
+        let message: JSONValue = ["id": .int(id), "method": .string(method), "params": params]
         let line: Data
-        do { line = try message.encodedLine() } catch { throw ACPError.invalidResponse("encode \(method): \(error)") }
+        do { line = try encodedLine(message) } catch { throw ACPError.invalidResponse("encode \(method): \(error)") }
 
         return try await withCheckedThrowingContinuation { (cont: CheckedContinuation<JSONValue, Error>) in
             lock.lock()
@@ -89,16 +93,18 @@ final class ACPClient: @unchecked Sendable {
                 return
             }
             pending[id] = cont
+            if let timeout {
+                let work = DispatchWorkItem { [weak self] in
+                    self?.fail(id, with: ACPError.timeout(method))
+                }
+                timeoutWorks[id] = work
+                DispatchQueue.global().asyncAfter(deadline: .now() + timeout, execute: work)
+            }
             lock.unlock()
 
             transport.send(line) { [weak self] error in
                 guard let self, error != nil else { return }
                 self.fail(id, with: ACPError.processExited(status: nil, stderr: self.transport.stderrTail))
-            }
-            if let timeout {
-                DispatchQueue.global().asyncAfter(deadline: .now() + timeout) { [weak self] in
-                    self?.fail(id, with: ACPError.timeout(method))
-                }
             }
         }
     }
@@ -110,23 +116,29 @@ final class ACPClient: @unchecked Sendable {
     }
 
     func notify(_ method: String, _ params: JSONValue) {
-        let message: JSONValue = ["jsonrpc": "2.0", "method": .string(method), "params": params]
-        if let line = try? message.encodedLine() { transport.send(line) }
+        let message: JSONValue = ["method": .string(method), "params": params]
+        if let line = try? encodedLine(message) { transport.send(line) }
     }
 
     /// Reply to an agent → client request, echoing its exact `id` (Int or String).
     func respond(id: JSONValue, result: JSONValue) {
-        let message: JSONValue = ["jsonrpc": "2.0", "id": id, "result": result]
-        if let line = try? message.encodedLine() { transport.send(line) }
+        let message: JSONValue = ["id": id, "result": result]
+        if let line = try? encodedLine(message) { transport.send(line) }
     }
 
     func respondError(id: JSONValue, code: Int, message: String) {
-        let msg: JSONValue = ["jsonrpc": "2.0", "id": id, "error": ["code": .int(code), "message": .string(message)]]
-        if let line = try? msg.encodedLine() { transport.send(line) }
+        let msg: JSONValue = ["id": id, "error": ["code": .int(code), "message": .string(message)]]
+        if let line = try? encodedLine(msg) { transport.send(line) }
     }
 
     func terminate(waitUntilExit: Bool = false) {
         transport.terminate(grace: 1.5, waitUntilExit: waitUntilExit)
+    }
+
+    private func encodedLine(_ message: JSONValue) throws -> Data {
+        guard provider != .codex, var fields = message.object else { return try message.encodedLine() }
+        fields["jsonrpc"] = "2.0"
+        return try JSONValue.object(fields).encodedLine()
     }
 
     // MARK: Incoming
@@ -138,6 +150,13 @@ final class ACPClient: @unchecked Sendable {
             return
         }
         let params = msg["params"] ?? .null
+        if provider == .codex, msg["id"] == nil, let method = msg["method"]?.string,
+           (method == "item/agentMessage/delta" || method == "item/reasoning/summaryTextDelta"),
+           var fields = params.object, let delta = fields.removeValue(forKey: "delta")?.string {
+            queueCodexDelta(method, fields: fields, text: delta)
+            return
+        }
+        if provider == .codex { flushCodexDelta() }
         if let method = msg["method"]?.string {
             if let id = msg["id"], id != .null {
                 callbackQueue.async { [weak self] in self?.onIncomingRequest?(id, method, params) }
@@ -157,8 +176,44 @@ final class ACPClient: @unchecked Sendable {
         }
     }
 
+    private func queueCodexDelta(_ method: String, fields: [String: JSONValue], text: String) {
+        deltaLock.lock()
+        defer { deltaLock.unlock() }
+        if let current = deltaBatch, current.method == method, current.fields == fields,
+           current.text.utf8.count + text.utf8.count <= 32_768 {
+            deltaBatch?.text.append(text)
+        } else {
+            deliverCodexDeltaLocked()
+            deltaBatch = (method, fields, text)
+        }
+        guard deltaTimer == nil else { return }
+        let timer = UUID()
+        deltaTimer = timer
+        DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + 0.008) { [weak self] in
+            self?.flushCodexDelta(timer: timer)
+        }
+    }
+
+    private func flushCodexDelta(timer: UUID? = nil) {
+        deltaLock.lock()
+        defer { deltaLock.unlock() }
+        if let timer, timer != deltaTimer { return }
+        deltaTimer = nil
+        deliverCodexDeltaLocked()
+    }
+
+    private func deliverCodexDeltaLocked() {
+        guard var batch = deltaBatch else { return }
+        deltaBatch = nil
+        batch.fields["delta"] = .string(batch.text)
+        let method = batch.method
+        let params = JSONValue.object(batch.fields)
+        callbackQueue.async { [weak self] in self?.onNotification?(method, params) }
+    }
+
     private func take(_ id: Int) -> CheckedContinuation<JSONValue, Error>? {
         lock.lock(); defer { lock.unlock() }
+        timeoutWorks.removeValue(forKey: id)?.cancel()
         return pending.removeValue(forKey: id)
     }
 
@@ -173,11 +228,15 @@ final class ACPClient: @unchecked Sendable {
     }
 
     private func handleExit(_ status: Int32) {
+        if provider == .codex { flushCodexDelta() }
         lock.lock()
         exited = true
         let all = pending
+        let works = timeoutWorks.values
         pending.removeAll()
+        timeoutWorks.removeAll()
         lock.unlock()
+        for w in works { w.cancel() }
         let tail = transport.stderrTail
         callbackQueue.async { [weak self] in
             for (_, cont) in all { cont.resume(throwing: ACPError.processExited(status: status, stderr: tail)) }

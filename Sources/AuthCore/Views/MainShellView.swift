@@ -62,6 +62,24 @@ struct MainShellView: View {
         .frame(minWidth: 960, minHeight: 640)
         .preferredColorScheme(controller.preferences.appearance.colorScheme)
         .background(WindowAccessor { session.window = $0 })
+        .sheet(item: $session.focusGroup) { group in
+            SelectedFocusView(group: group)
+                .environmentObject(controller)
+                .environmentObject(session)
+        }
+        .sheet(isPresented: $session.showReviewFlow) {
+            LaunchReviewFlowView().environmentObject(controller).environmentObject(session)
+        }
+        .sheet(isPresented: $session.showComparisonSettings) {
+            AgentComparisonSettings()
+                .environmentObject(controller)
+                .environmentObject(controller.agents)
+        }
+        .sheet(isPresented: $session.showCodexImport) {
+            CodexImportView()
+                .environmentObject(controller)
+                .environmentObject(session)
+        }
     }
 
     private var shell: some View {
@@ -78,7 +96,7 @@ struct MainShellView: View {
             }
             VStack(spacing: 0) {
                 VStack(spacing: 0) {
-                    TopBarView(camera: session.camera)
+                    TopBarView()
                         .frame(height: Theme.toolbarHeight)
                     Rectangle().fill(Theme.divider).frame(height: 1)
                 }
@@ -86,7 +104,7 @@ struct MainShellView: View {
                 ZStack(alignment: .top) {
                     if let doc = session.activeCanvas {
                         // AppKit-level hit clip: cards panned above the canvas can never take top-bar clicks.
-                        HitClippedView {
+                        HitClippedView(camera: session.camera) {
                             ZoomContainerView(camera: session.camera, zoom: session.zoom, doc: doc)
                                 .environmentObject(controller)
                                 .environmentObject(session)
@@ -126,7 +144,7 @@ struct MainShellView: View {
 struct ZoomContainerView: View {
     @EnvironmentObject var controller: WorkspaceController
     @EnvironmentObject var session: WindowSession
-    @ObservedObject var camera: CanvasCamera
+    let camera: CanvasCamera
     @ObservedObject var zoom: ZoomState
     let doc: CanvasDocument
 
@@ -137,7 +155,8 @@ struct ZoomContainerView: View {
             let p = clamp(inPage && zoom.morphProgress.isFinite ? zoom.morphProgress : 0, 0, 1.05)
             let charge = clamp(inPage && zoom.exitCharge.isFinite ? zoom.exitCharge : 0, 0, 1)
             ZStack(alignment: .topLeading) {
-                InfiniteCanvasView(camera: camera, doc: doc, interactive: !inPage && session.paletteScope == nil)
+                InfiniteCanvasView(camera: camera, doc: doc, interactive: !inPage && session.paletteScope == nil,
+                                   isBackgroundedByPage: inPage && !zoom.isMorphing)
                     .scaleEffect(max(0.5, 1 + 0.04 * p * (1 - charge)))
                     .opacity(Double(clamp(lerp(1, 0.15, p) + 0.45 * charge * p, 0, 1)))
                     .allowsHitTesting(!inPage)
@@ -165,6 +184,9 @@ struct ZoomContainerView: View {
             }
             .frame(width: geo.size.width, height: geo.size.height)
             .clipped()
+            .environment(\.inspectMarkdownFile, { path, line in
+                session.inspectFile(path: path, line: line)
+            })
         }
     }
 
@@ -226,7 +248,11 @@ struct PageMorph: ViewModifier, Animatable {
             .scaleEffect(g.contentScale, anchor: .topLeading)
             .frame(width: max(g.rect.width, 1), height: max(g.rect.height, 1), alignment: .topLeading)
             .clipShape(RoundedRectangle(cornerRadius: g.radius, style: .continuous))
-            .shadow(color: .black.opacity(0.25 * Double(max(c, 1 - p))), radius: 24, y: 8)
+            .background(
+                RoundedRectangle(cornerRadius: g.radius, style: .continuous)
+                    .fill(Theme.canvasBackground)
+                    .shadow(color: .black.opacity(0.25 * Double(max(c, 1 - p))), radius: 24, y: 8)
+            )
             .scaleEffect(g.chargeScale, anchor: .center)
             .offset(x: g.rect.minX, y: g.rect.minY)
             .opacity(g.opacity)
@@ -251,7 +277,7 @@ struct ExitHint: View {
                 .foregroundStyle(Theme.textPrimary)
         }
         .padding(.horizontal, 14).padding(.vertical, 8)
-        .background(Capsule().fill(.regularMaterial))
+        .background(Capsule().fill(Theme.popoverBackground.opacity(0.94)))
         .overlay(Capsule().strokeBorder(Theme.cardBorder))
         .opacity(Double(clamp(charge * 3, 0, 1)))
         .scaleEffect(0.9 + 0.1 * clamp(charge * 3, 0, 1))

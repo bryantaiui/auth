@@ -9,13 +9,15 @@ struct UsageDashboardView: View {
 
     @State private var timeframe: UsageTimeframe = .month
     @State private var confirmReset = false
+    @State private var cachedComparison: UsageComparison?
+    @State private var cachedCodex: ProviderUsageSummary?
 
     init(quotaService: QuotaService) {
         self.quotaService = quotaService
     }
 
     var body: some View {
-        let comparison = controller.usageTracker.comparison(timeframe: timeframe)
+        let comparison = cachedComparison ?? controller.usageTracker.comparison(timeframe: timeframe)
 
         VStack(alignment: .leading, spacing: 14) {
             header
@@ -29,6 +31,8 @@ struct UsageDashboardView: View {
                 providerCard(comparison.claude)
             }
 
+            if let codex = cachedCodex { providerCard(codex) }
+
             if let cli = controller.usageTracker.claudeCLIStats, cli.messageCount > 0 {
                 cliFootnote(cli)
             }
@@ -38,9 +42,19 @@ struct UsageDashboardView: View {
         .padding(20)
         .frame(width: 630)
         .onAppear {
+            cachedComparison = controller.usageTracker.comparison(timeframe: timeframe)
+            cachedCodex = controller.usageTracker.summary(for: .codex, timeframe: timeframe)
             quotaService.refreshIfNeeded(
                 agyBinaryPath: controller.preferences.binaryOverride(for: .antigravity)
             )
+        }
+        .onChange(of: timeframe) { _, tf in
+            cachedComparison = controller.usageTracker.comparison(timeframe: tf)
+            cachedCodex = controller.usageTracker.summary(for: .codex, timeframe: tf)
+        }
+        .onChange(of: controller.usageTracker.events) { _, _ in
+            cachedComparison = controller.usageTracker.comparison(timeframe: timeframe)
+            cachedCodex = controller.usageTracker.summary(for: .codex, timeframe: timeframe)
         }
         .background(
             RoundedRectangle(cornerRadius: 16, style: .continuous)
@@ -115,6 +129,7 @@ struct UsageDashboardView: View {
                     .foregroundStyle(Theme.textSecondary)
                 Spacer()
                 Button {
+                    Task { await agents.refreshCodexRateLimits() }
                     quotaService.refreshIfNeeded(
                         agyBinaryPath: controller.preferences.binaryOverride(for: .antigravity),
                         force: true
@@ -239,6 +254,19 @@ struct UsageDashboardView: View {
                 .padding(10)
                 .frame(maxWidth: .infinity, alignment: .topLeading)
                 .background(RoundedRectangle(cornerRadius: 9, style: .continuous).fill(Theme.subtleFill.opacity(0.65)))
+            }
+            if let codex = quotaService.observedWindows[.codex] {
+                HStack(spacing: 8) {
+                    AgentIconView(provider: .codex, size: 12)
+                    Text("Codex account").font(Theme.font(11.5, weight: .semibold))
+                    if let remaining = codex.remainingFraction {
+                        Text("\(Int((remaining * 100).rounded()))% remaining").font(Theme.font(11))
+                    }
+                    if let reset = codex.resetAt {
+                        Text("Resets in \(QuotaService.formatCountdown(to: reset))").font(Theme.font(11))
+                    }
+                }
+                .foregroundStyle(Theme.textSecondary)
             }
         }
         .padding(12)

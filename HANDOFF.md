@@ -1,11 +1,11 @@
 # Auth — Complete Project Handoff & Architecture State
 
-**Last updated:** 2026-12-08  
-**Repository:** `/Users/bryantneil/Programming/Auth/`  
-**Installed App Bundle:** `/Applications/Auth.app`  
-**Codebase Scale:** 77 Swift files · 23,798 lines (`Sources/Auth/` + `Sources/AuthCore/`)
+**Last updated:** 2026-12-10  
+**Repository:** `/Users/bryantneil/Programming/Auth/` (`main`, HEAD `4ff9427` + uncommitted Wave 4 performance & V5 test changes installed in `/Applications/Auth.app`)  
+**Installed App Bundle:** `/Applications/Auth.app` (`bundleId: local.auth.app`)  
+**Codebase Scale:** 87 Swift files · 28,796 lines (`Sources/Auth/` + `Sources/AuthCore/`)
 
-> Attach this file at the start of any new chat so the assistant has 100% architectural, implementation, persistence, UI, and test-baseline context without needing to re-discover what was built.
+> Attach `@HANDOFF.md` at the start of a new Codex chat to continue development immediately with full architectural, protocol, performance-invariant, persistence, UI, and test context.
 
 ---
 
@@ -34,8 +34,8 @@ Prior design/plan documents already in this folder for deep historical reference
   - Spawns `agy acp` and `claude-agent-acp` directly over stdio NDJSON without extra API keys or wrapper proxies.
   - Supports session lifecycle (`initialize`, `session/new`, `session/resume`, `session/load`, `session/prompt`, `session/cancel`, `authenticate`), OAuth sign-in helpers (`WorkspaceController+Agents.swift`), sticky per-provider Model & Thought/Effort pickers, and tool permission policies (`ask` vs `autoInWorkspace` confined to the attached workspace path in `WorkspaceController+Permissions.swift`).
 - **2D Outward Branching Canvas + Zoom Morph (`InfiniteCanvasView`, `BlockCardView`, `BlockPageView`, `MainShellView`):**
-  - Root prompts flow vertically; follow-ups branch horizontally outward (`TreeLayoutEngine`), each card displaying the full AI answer (`fixedSize(vertical: true)`) or scrolling cleanly when given a custom height.
-  - Double-clicking a card (or pinching in past `2.40×`) smoothly morphs into full-screen Page Mode (`PageMorph`); pinching out charges the exit ring back to Canvas Mode.
+  - Root prompts flow vertically; follow-ups branch horizontally outward (`TreeLayoutEngine`), each card displaying the full AI answer (`fixedSize(vertical: true)`) or scrolling cleanly when given a custom height (`allowHorizontalScroll: false` on canvas cards so 2-finger pan gestures never stall inside code/math blocks).
+  - Double-clicking a card (or pressing `Return` / clicking the expand button) smoothly morphs into full-screen Page Mode (`PageMorph`); pinching out in Page Mode (`PageGestureHost`) charges the exit ring back to Canvas Mode (zoom-in alone does not auto-enter Page Mode).
   - Tool executions render expandable `ToolCallCardView`s with inline unified diffs and touched-file metadata.
 
 ### Design System & Rich IDE Controls (`DESIGN.md`)
@@ -125,6 +125,11 @@ Prior design/plan documents already in this folder for deep historical reference
   - **Wave 1 (Quotas, Hardening & Attention):** `QuotaService` (`agy usage --json` 5-min cached probe, deduplicated `~/.claude/projects/**/*.jsonl` cost/cache/token analytics, observed `rate_limit_event` windows), `interaction_` clarifying-question guard (never auto-approved even under `.turbo`), `securityWarning` metadata, fail-closed `extractCheckedPaths` / `hasUnverifiablePaths`, `FailureClassifier` (`authentication`, `quotaExhausted` + reset countdown + 1-click opposite-agent handoff, `rateLimited`, `contextTooLong`, `modelUnavailable`, `providerRefused`, `agentExited`), 16 KB `ToolCallRecord.outputText` truncation cap, `ACPTransport` pipe close guard on exit, `"default"` sentinel suppression in `AgentManager`, `AttentionManager` (4-state badges: Blocked / Working / Done Unread / Idle, Dock badge, focus-aware notifications/sound, `⌘⇧A` Jump to Next Needs You), and `KeepAwakeController` (`ProcessInfo.beginActivity` while streaming).
   - **Wave 2 (Spatial Git & Plan Workflows):** `GitCheckpointEngine` (hidden `refs/auth/checkpoints/...` via isolated temp `GIT_INDEX_FILE`, `.gitignore`-safe restore with `pre-restore` backup), `RightDiffPane` (`⌘⇧G`) with inline line review comments (`ReviewCommentChip`), `GitWorktreeEngine` for isolated parallel **Ask Both** coding variants + `VariantCompareView` (`Apply Winner` + `pre-apply` backup + cleanup), and `PlanExtractor` + `executePlanSteps` (`Branch Children`, `Parallel Swarm`, `Sequential Queue`).
   - **Wave 3 (Composer Power-Ups & Project Intelligence):** `ComposerPowerUps` (`@` files/cards, `/` Quick Commands, `$` skills autocomplete, `↑`/`↓` prompt recall, `⌘S` persistent `PromptStashStore`, auto-dequeuing `QueuedPrompt`, mid-turn `Steer`, Quote/Cite excerpts, `<review_comments>/<cited_excerpts>/<referenced_files>` wrapping), `ProjectKnowledgeEngine` (opt-in `.cursorrules`/`.cursor/rules/`/`.windsurfrules`/`.clinerules`/`copilot-instructions.md` + `SKILL.md` + `"Always/Never/Prefer"` lessons injected via `<project_knowledge>`), and customizable Quick Commands in Settings & Command Palette.
+  - **Wave 4 (120Hz FPS, CPU & RAM Optimization Pass):**
+    - *Leaks & Background Loops:* Broke `WindowSession ↔ CommandPaletteModel` & `TrackpadMonitorView` retain cycles; released `CommandPaletteModel` closures on `close()` with pre-lowercased fuzzy matching; cleared window/settings delegates & `NSEvent` monitors on close/quit; paused `ResourceMonitor` timers/`CADisplayLink` when occluded; lazily started/stopped `idleSleepTimer`; cleaned `AgentManager.sessionCatalogs` on terminate; cancelled `ACPClient` timeout work items.
+    - *120Hz Canvas & GPU Pipeline:* Eliminated `HitClippedHostingView` vs `EdgeNSView` `contentsScale` ping-pong (`authSkipScaleBoost`, `2.0×` boost cap <= `4.0×` & `4M px` VRAM cap, throttled pan walks); converted `BlockCardView` to pass `controller`/`session` directly so `.equatable()` works; added `< 0.35×` low-detail LOD; paused hidden `LiveStreamingCardBody` behind Page Mode or occlusion; gated `resizeHandles` & `CardShadowView`; switched `DotGridNSView` to cached `CGImage` dots + sparser zoom-out spacing; moved `ConnectorLayer` strokes to GPU-transformed `CAShapeLayer`s with fingerprint caching; cached `PlanExtractor.cachedSteps`; isolated `ComposerDraftStore` (`ObservedComposerDraft`) & `ZoomHUDState` (`ZoomPillOverlay`); replaced `.regularMaterial` chrome with opaque tinted fills; moved `PageMorph` shadow onto background card shape.
+    - *Streaming Markdown, Math, Diffs & Right Panes:* Isolated `isStreaming` tail blocks in `MarkdownContentView` (`MDBlockView: Equatable`, single `@Environment(\.colorScheme)`); replaced raw string keys in `MarkdownRenderCache` with 128-bit FNV/SplitMix compact keys + memory-pressure eviction; removed duplicate `SyntaxHighlighter.cache` & precomputed static specs; set `MathTypesetter` to `3.0×` + cached `CTFont`s and isolated `MathBlockView` hover; switched `FileChipResolver`/`PromptComposerView` autocomplete to non-blocking `WorkspaceFileIndex.cachedPaths` (120s TTL, max 6 workspaces) & `ProjectKnowledgeEngine.cachedUserGlobalSkills`; added Myers `NSCache` + `DiffLineRow` + `LazyVStack` in `DiffView` and `reloadTask` cancellation in `RightDiffPane`; cached `UsageDashboardView` comparison, `RightDataPane` TOC/formatter, and single-pass `SidebarView` grouping via `StreamingStore.activeCanvasIds`.
+    - *Terminal, Persistence, Git & Core Telemetry:* Snapshot-based lock-free `RightTerminalPane` rendering with cached `TermStyle` attributes & view-mount gating + reused 64 KB PTY read buffer; compact JSON `CanvasStore` writes + `dirtyCanvasIds` flush + LRU eviction (`maxResidentIdleCanvases = 6`) + 2s decoupled `scheduleViewportPersist`; coalesced `commitAndApplyToolCall` + `128 KB` diff / `12` revision caps + background `uploadDataFilesAsync`; 128 KB chunked `autoreleasepool` Claude JSONL scanning & concurrent pipe drain in `QuotaService`; async startup load & 5s debounced save in `UsageTracker`; cursor-scanned `ACPTransport`; `JSONSerialization` `JSONValue.parse`; deterministic 64-bit FNV-1a fingerprints; cached `Theme` font names; and single-process `git cat-file --batch` in `GitCheckpointEngine`.
 
 ---
 
@@ -161,10 +166,39 @@ Prior design/plan documents already in this folder for deep historical reference
 
 ---
 
+## 3A. Runtime Architecture, Data Flow & Performance Invariants
+
+### Startup & Multi-Window Ownership
+1. `Sources/Auth/main.swift` ignores `SIGPIPE`, routes `--make-icon` / `--self-test <phase>` flags cleanly, or launches `AuthApplication.run()`.
+2. `AppDelegate` holds one shared `@MainActor WorkspaceController` and manages multiple NSWindows (`WindowSession` instances — main windows plus embedded `splitSession` in `RightSplitCanvasPane`), global keyboard shortcuts, and window occlusion state (`resourceMonitor.setOccluded`).
+3. **Zero Cold-Launch Subprocesses:** `WorkspaceController` hydrates preferences, canvas index (`index.json`), prompt stash (`prompt_stash.json`), cached catalogs (`catalog_cache.json`), and usage telemetry (`usage.json`, loaded asynchronously) without spawning `agy acp` or `claude-agent-acp` until a turn actually starts or a user explicitly probes quotas/catalogs.
+
+### Prompt → ACP → Streaming → Persistence Pipeline
+1. **Composer Submission (`PromptComposerView` / `InlineCanvasComposer` → `WindowSession` → `WorkspaceController+Streaming`):**
+   - `WindowSession.composerDraft` (`ComposerDraftStore`) isolates live typing state from `WindowSession.objectWillChange` while keeping the synchronous `composerDraftText` forwarding accessor for self-tests.
+   - `submitPrompt` / `submitDualPrompt` appends `BlockNode` (`.streaming`), records Undo, opens a live buffer in `StreamingStore`, and launches an async `runBlock` task.
+2. **Scoped Context Assembly (`CanvasContextBuilder`, `BranchContextBuilder`, `ProjectKnowledgeEngine`):**
+   - Builds an isolated single-canvas envelope (`maxTotalContextChars = 28_000`) combining `<project_knowledge>`, `<canvas_data>`, `<active_branch_lineage>`, `<focused_cards>`, `<other_canvas_cards>`, and `<tool_summary>`.
+   - Warm session reuse (`SessionRouter.reuseParent`) diffs deterministic 64-bit FNV-1a `blockFingerprint`s against `SessionContextSnapshot` and sends incremental `<canvas_update>` deltas.
+3. **Subprocess NDJSON Transport (`AgentManager` → `ACPClient` → `ACPTransport`):**
+   - Cursor-scans stdout NDJSON (`maxLineBufferBytes = 16 MB`), parses payloads via `JSONSerialization`-backed `JSONValue.parse`, enforces permission checks in `WorkspaceController+Permissions.swift` (`Request Review`, `Default`, `Auto`, `Turbo` + fail-closed path/question guards), and delivers session updates back to `WorkspaceController`.
+4. **Isolated 20Hz UI Streaming & Lazy Disk Persistence (`StreamingStore`, `CanvasStore`):**
+   - Token/thought deltas write only into per-block `StreamingBlockBuffer` (`50ms` < 6 KB / `100ms` >= 6 KB), updating only the active card/page/message instead of `@Published documents`.
+   - Checkpoints flush every `5s` (`streaming: true` -> `6s` save debounce); pan/zoom viewports persist via `scheduleViewportPersist` (`2s`) without mutating `@Published documents`.
+   - `WorkspaceController` tracks `dirtyCanvasIds`, writes compact JSON atomically via `CanvasStore.atomicWrite`, and enforces LRU eviction (`maxResidentIdleCanvases = 6`) for non-open, non-streaming idle canvases.
+
+### Critical 120Hz & Memory Invariants (Do Not Regress)
+- **GPU Layer Boost vs Vector Layers:** `HitClippedHostingView` caps `targetContentsScale` at `2.0×` backing scale (`4.0×` Retina) and `<= 4M px` area, and skips any layer tree with `authSkipScaleBoost == true` (`EdgeNSView`, `DotGridNSView`, `ConnectorNSView`, `ShadowNSView`).
+- **Keep `BlockCardView.equatable()` Fast:** Do not re-add `@EnvironmentObject` to `BlockCardView` or `CardFloatingToolbar`; pass `controller`/`session` explicitly and avoid `.regularMaterial` backdrop blur on floating canvas chrome.
+- **Keep Main Thread Non-Blocking:** Never call `FileManager.fileExists`, `WorkspaceFileIndex.indexSync`, or uncached disk/git subprocesses during SwiftUI `body` evaluation or typing (`@`/`$` autocomplete uses `cachedPaths` & `cachedUserGlobalSkills`).
+- **Compatibility Contracts:** Preserve `CanvasUndoStack.maxDepth == 50`, synchronous `WindowSession.composerDraftText`, synchronous `WorkspaceController.uploadDataFiles` (UI uses `uploadDataFilesAsync`), and synchronous `UsageTracker.loadFromDiskOrBackfill()`.
+
+---
+
 ## 4. Persistence Layout (`~/Library/Application Support/Auth/`)
 
 - `index.json` — `[CanvasSummary]` sorted by `updatedAt` (auto-rebuilt if corrupted/missing).
-- `canvases/<uuid>.json` — Full `CanvasDocument` (pretty/sorted JSON encoded asynchronously on `ioQueue` and written atomically via temp file + `replaceItemAt`).
+- `canvases/<uuid>.json` — Full `CanvasDocument` (compact JSON encoded asynchronously on `ioQueue` and written atomically via temp file + `replaceItemAt`).
 - `preferences.json` — `Preferences` (appearance, typography `useSystemFont`, default agent/model/effort, `defaultPermissionPolicy`, binary overrides, dock/pane layout, `idleAgentSleepMinutes = 15`, `streamStallTimeoutSeconds = 45`, `showPerformanceHUD`).
 - `usage.json` — `[UsageEvent]` (Antigravity vs Claude per-turn token, request, and tool telemetry).
 - `prompt_stash.json` — `[StashedPrompt]` persisted per-canvas composer drafts (`⌘S`).
@@ -200,7 +234,7 @@ Prior design/plan documents already in this folder for deep historical reference
 | `Delete` / `Backspace` | Non-destructively delete selected card(s) (re-parents children) or arrow |
 | `⌃Z` / `⌘Z` | Undo (canvas graph when not editing text; text undo when typing) |
 | `⌃⇧Z` / `⌃Y` / `⌘⇧Z` | Redo |
-| `Return` / Double-click card | Open selected card in Full-Page view (pinch > 2.40× also enters) |
+| `Return` / Double-click card | Open selected card in Full-Page view |
 | Double/Triple-click empty canvas | Spawn Inline AI Composer at clicked world point |
 | 1-finger drag empty canvas | Marquee box selection (`⌘`/`⇧` for additive) |
 | `Space` + drag / Middle drag / 2-finger scroll | Pan canvas; trackpad pinch or `⌘`/`⌥` + scroll zooms (10%–300%) |
@@ -221,14 +255,14 @@ swift build
 codesign --verify --deep --strict /Applications/Auth.app
 ```
 
-**Latest Verified Baseline (after V4):**
-- `swift build` — `Build complete! (21.54s)`, **0 errors, 0 warnings**.
-- `./build.sh` — `Build complete! (63.99s)`, assembled & installed `/Applications/Auth.app` (with `AppIcon.icns` + bundled `auth-logo.jpg`).
-- `/Applications/Auth.app/Contents/MacOS/Auth --self-test v3` — `PASS — 137 passed, 0 failed (v3)`.
-- `/Applications/Auth.app/Contents/MacOS/Auth --self-test all` — `PASS — 526 passed, 0 failed (phase1, phase2, phase3, phase5, v2, v3)`.
+**Latest Verified Baseline (after V5 + Wave 4 Performance Pass):**
+- `swift build` — `Build complete! (3.58s)`, **0 errors, 0 warnings**.
+- `./build.sh` — `Build complete! (70.54s)`, assembled & installed `/Applications/Auth.app` (with `AppIcon.icns` + bundled `auth-logo.jpg`).
+- `/Applications/Auth.app/Contents/MacOS/Auth --self-test v5` — `PASS — 93 passed, 0 failed (v5)`.
+- `/Applications/Auth.app/Contents/MacOS/Auth --self-test all` — `PASS — 619 passed, 0 failed (phase1, phase2, phase3, phase5, v2, v3, v5)`.
 - `codesign --verify --deep --strict /Applications/Auth.app` — exited with code `0` (`CODESIGN_OK`).
 
-Available test targets via `--self-test <phase>`: `phase1`, `phase2`, `phase3`, `phase5`, `v2`, `v3`, `live` (spawns live ACP agents for end-to-end prompt smoke test), `all`.
+Available test targets via `--self-test <phase>`: `phase1`, `phase2`, `phase3`, `phase5`, `v2`, `v3`, `v5`, `live` (spawns live ACP agents for end-to-end prompt smoke test), `all`.
 
 ---
 

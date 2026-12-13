@@ -5,6 +5,7 @@ struct PermissionBannerView: View {
     let request: PendingPermissionRequest
     var workspace: String?
     var onSelect: (String?) -> Void
+    @State private var codexAnswers: [String: String] = [:]
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
@@ -79,6 +80,37 @@ struct PermissionBannerView: View {
                     }
                 }
             }
+            if let questions = request.codexQuestions {
+                ForEach(questions) { question in
+                    let answer = Binding(get: { codexAnswers[question.id] ?? "" },
+                                         set: { codexAnswers[question.id] = $0 })
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text(question.prompt).font(Theme.font(12))
+                        if question.secret {
+                            SecureField("Answer", text: answer)
+                        } else {
+                            TextField("Answer", text: answer)
+                            if !question.options.isEmpty {
+                                Menu("Suggested answers") {
+                                    ForEach(question.options, id: \.self) { option in
+                                        Button(option) { answer.wrappedValue = option }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                HStack {
+                    Button("Skip") { onSelect(nil) }
+                    Button("Send Answers") {
+                        let answers = codexAnswers.mapValues { ["answers": [$0]] }
+                        if let data = try? JSONEncoder().encode(answers) {
+                            onSelect(String(decoding: data, as: UTF8.self))
+                        }
+                    }
+                    .disabled(codexAnswers.isEmpty)
+                }
+            }
             HStack(spacing: 8) {
                 Spacer()
                 ForEach(sortedOptions) { option in
@@ -91,7 +123,7 @@ struct PermissionBannerView: View {
                     }
                     .buttonStyle(.plain)
                 }
-                if request.options.isEmpty {
+                if request.options.isEmpty, request.codexQuestions == nil {
                     Button("Dismiss") { onSelect(nil) }
                 }
             }

@@ -60,6 +60,19 @@ enum TerminalPalette {
 
 // MARK: - Engine (thread-safe screen + PTY)
 
+struct TerminalScreenSnapshot: Sendable {
+    let generation: Int
+    let frozenLineCount: Int
+    let rows: Int
+    let cursorRow: Int
+    let cursorCol: Int
+    let cursorVisible: Bool
+    let title: String?
+    let frozenStartIndex: Int
+    let frozenSlice: [[TermCell]]
+    let screenLines: [[TermCell]]
+}
+
 /// Owns the screen model and the PTY. Output is parsed on the PTY queue under a lock; the main thread
 /// is notified (coalesced to ~60 fps) to render.
 final class TerminalEngine: @unchecked Sendable {
@@ -114,6 +127,32 @@ final class TerminalEngine: @unchecked Sendable {
         }
     }
 
+    func snapshot(renderedGeneration: Int, renderedFrozen: Int) -> TerminalScreenSnapshot {
+        lock.lock()
+        defer { lock.unlock() }
+        let fullRebuild = (screen.generation != renderedGeneration) || (screen.frozenLineCount < renderedFrozen)
+        let startIdx = fullRebuild ? 0 : renderedFrozen
+        let frozenCount = screen.frozenLineCount
+        let frozenSlice: [[TermCell]] = frozenCount > startIdx ? Array(screen.lines[startIdx..<frozenCount]) : []
+        var activeRows: [[TermCell]] = []
+        activeRows.reserveCapacity(screen.rows)
+        for r in 0..<screen.rows {
+            activeRows.append(screen.screenLine(r))
+        }
+        return TerminalScreenSnapshot(
+            generation: screen.generation,
+            frozenLineCount: frozenCount,
+            rows: screen.rows,
+            cursorRow: screen.cursorRow,
+            cursorCol: screen.cursorCol,
+            cursorVisible: screen.cursorVisible,
+            title: screen.title,
+            frozenStartIndex: startIdx,
+            frozenSlice: frozenSlice,
+            screenLines: activeRows
+        )
+    }
+
     func withScreen<T>(_ body: (TerminalScreen) -> T) -> T {
         lock.lock(); defer { lock.unlock() }
         return body(screen)
@@ -126,51 +165,79 @@ final class TerminalEngine: @unchecked Sendable {
 /// rebuilds fully when the screen's `generation` changes (trim, clear, alternate screen).
 @MainActor
 final class TerminalRenderer {
+    private struct AttrCacheKey: Hashable {
+        let style: TermStyle
+        let cursor: Bool
+    }
+
     let storage = NSTextStorage()
     var font = NSFont.monospacedSystemFont(ofSize: 12, weight: .regular)
     private lazy var boldFont = NSFontManager.shared.convert(font, toHaveTrait: .boldFontMask)
     private lazy var italicFont = NSFontManager.shared.convert(font, toHaveTrait: .italicFontMask)
-    private var renderedGeneration = -1
-    private var renderedFrozen = 0
+    private(set) var renderedGeneration = -1
+    private(set) var renderedFrozen = 0
     private var frozenLength = 0 // UTF-16 length of the frozen prefix in `storage`
+    private var attrCache: [AttrCacheKey: [NSAttributedString.Key: Any]] = [:]
     var cursorEnabled = true
 
-    /// Returns true when the storage changed.
     @discardableResult
     func render(_ screen: TerminalScreen, cursorShown: Bool) -> Bool {
+        let fullRebuild = (screen.generation != renderedGeneration) || (screen.frozenLineCount < renderedFrozen)
+        let startIdx = fullRebuild ? 0 : renderedFrozen
+        let frozenSlice: [[TermCell]] = screen.frozenLineCount > startIdx ? Array(screen.lines[startIdx..<screen.frozenLineCount]) : []
+        var activeRows: [[TermCell]] = []
+        activeRows.reserveCapacity(screen.rows)
+        for r in 0..<screen.rows { activeRows.append(screen.screenLine(r)) }
+        return render(TerminalScreenSnapshot(
+            generation: screen.generation,
+            frozenLineCount: screen.frozenLineCount,
+            rows: screen.rows,
+            cursorRow: screen.cursorRow,
+            cursorCol: screen.cursorCol,
+            cursorVisible: screen.cursorVisible,
+            title: screen.title,
+            frozenStartIndex: startIdx,
+            frozenSlice: frozenSlice,
+            screenLines: activeRows
+        ), cursorShown: cursorShown)
+    }
+
+    /// Renders from a lock-free snapshot (all NSAttributedString building happens outside `engine.lock`).
+    @discardableResult
+    func render(_ snap: TerminalScreenSnapshot, cursorShown: Bool) -> Bool {
         storage.beginEditing()
         defer { storage.endEditing() }
         var changed = false
-        if screen.generation != renderedGeneration || screen.frozenLineCount < renderedFrozen {
+        if snap.generation != renderedGeneration || snap.frozenLineCount < renderedFrozen {
             storage.setAttributedString(NSAttributedString())
-            renderedGeneration = screen.generation
+            renderedGeneration = snap.generation
             renderedFrozen = 0
             frozenLength = 0
             changed = true
         }
         // 1. Freeze lines that scrolled off since the last render.
-        if screen.frozenLineCount > renderedFrozen {
+        if snap.frozenLineCount > renderedFrozen, !snap.frozenSlice.isEmpty {
             let chunk = NSMutableAttributedString()
-            for i in renderedFrozen..<screen.frozenLineCount {
-                chunk.append(attributed(screen.lines[i], cursorCol: nil))
+            for line in snap.frozenSlice {
+                chunk.append(attributed(line, cursorCol: nil))
                 chunk.append(newline)
             }
             // Replace the old live region with the new frozen lines (live is re-rendered below).
             storage.replaceCharacters(in: NSRange(location: frozenLength, length: storage.length - frozenLength), with: chunk)
             frozenLength += chunk.length
-            renderedFrozen = screen.frozenLineCount
+            renderedFrozen = snap.frozenLineCount
             changed = true
         }
         // 2. Live screen: trailing blank rows below the cursor are omitted.
-        var lastRow = screen.rows - 1
-        while lastRow > screen.cursorRow, TerminalScreen.plainText(screen.screenLine(lastRow)).isEmpty,
-              !screen.screenLine(lastRow).contains(where: { !$0.isBlank }) {
+        var lastRow = max(0, snap.rows - 1)
+        while lastRow > snap.cursorRow, lastRow < snap.screenLines.count,
+              !snap.screenLines[lastRow].contains(where: { !$0.isBlank }) {
             lastRow -= 1
         }
         let live = NSMutableAttributedString()
-        for r in 0...lastRow {
-            let showCursor = cursorShown && cursorEnabled && screen.cursorVisible && r == screen.cursorRow
-            live.append(attributed(screen.screenLine(r), cursorCol: showCursor ? screen.cursorCol : nil))
+        for r in 0...min(lastRow, max(0, snap.screenLines.count - 1)) {
+            let showCursor = cursorShown && cursorEnabled && snap.cursorVisible && r == snap.cursorRow
+            live.append(attributed(snap.screenLines[r], cursorCol: showCursor ? snap.cursorCol : nil))
             if r < lastRow { live.append(newline) }
         }
         let liveRange = NSRange(location: frozenLength, length: storage.length - frozenLength)
@@ -184,11 +251,14 @@ final class TerminalRenderer {
         renderedGeneration = -1
         renderedFrozen = 0
         frozenLength = 0
+        attrCache.removeAll(keepingCapacity: true)
     }
 
     private lazy var newline = NSAttributedString(string: "\n", attributes: [.font: font, .foregroundColor: TerminalPalette.foreground])
 
     private func attributes(for style: TermStyle, cursor: Bool) -> [NSAttributedString.Key: Any] {
+        let key = AttrCacheKey(style: style, cursor: cursor)
+        if let cached = attrCache[key] { return cached }
         var fg = TerminalPalette.color(style.fg, isForeground: true)
         var bg: NSColor? = style.bg == .default ? nil : TerminalPalette.color(style.bg, isForeground: false)
         if case .indexed(let n) = style.fg, style.bold, n < 8 { fg = TerminalPalette.indexed(Int(n) + 8) }
@@ -205,6 +275,8 @@ final class TerminalRenderer {
         if let bg { attrs[.backgroundColor] = bg }
         if style.underline { attrs[.underlineStyle] = NSUnderlineStyle.single.rawValue }
         if style.strikethrough { attrs[.strikethroughStyle] = NSUnderlineStyle.single.rawValue }
+        if attrCache.count > 512 { attrCache.removeAll(keepingCapacity: true) }
+        attrCache[key] = attrs
         return attrs
     }
 
@@ -254,7 +326,10 @@ final class TerminalSessionModel: ObservableObject {
     private(set) var rows = 24
     private var lastCwdCheck = Date.distantPast
     private var startedOnce = false
+    private var ownedCodexThread: String?
     private var hasFocus = false
+    private var isViewMounted = true
+    private var needsDeferredRender = false
     /// Set by the text view: called after the storage changes so it can keep the scroll pinned.
     var didRender: (() -> Void)?
 
@@ -269,6 +344,7 @@ final class TerminalSessionModel: ObservableObject {
             guard let self, let e, e === self.engine else { return }
             self.isRunning = false
             self.exitStatus = status
+            self.releaseCodexThread()
             _ = e.detach()
             e.receive(Data("\r\n\u{1B}[2m[Process completed — press Return to start a new shell]\u{1B}[0m\r\n".utf8))
         }
@@ -302,15 +378,17 @@ final class TerminalSessionModel: ObservableObject {
         start(in: startedOnce ? currentDirectory : preferredDirectory)
     }
 
-    private func start(in directory: String) {
+    @discardableResult
+    private func start(in directory: String, executable: String? = nil, arguments: [String] = ["-l"],
+                       environment: [String: String] = TerminalSessionModel.shellEnvironment()) -> Bool {
         let fresh = TerminalEngine(cols: cols, rows: rows)
         wire(fresh)
         engine = fresh
         renderer.reset()
         let shell = FileManager.default.isExecutableFile(atPath: "/bin/zsh") ? "/bin/zsh" : "/bin/sh"
         do {
-            let session = try LocalPTYSession(executable: shell, arguments: ["-l"],
-                                               environment: Self.shellEnvironment(),
+            let session = try LocalPTYSession(executable: executable ?? shell, arguments: arguments,
+                                               environment: environment,
                                                workingDirectory: directory, cols: cols, rows: rows)
             startedOnce = true
             isRunning = true
@@ -322,10 +400,30 @@ final class TerminalSessionModel: ObservableObject {
             isRunning = false
         }
         renderNow()
+        return isRunning
+    }
+
+    func resumeCodex(threadId: String, directory: String, executable: String, home: URL) -> Bool {
+        guard !isRunning else { return false }
+        var env = Self.shellEnvironment()
+        env["CODEX_HOME"] = home.path
+        env["CODEX_SQLITE_HOME"] = home.path
+        ownedCodexThread = threadId
+        let success = start(in: directory, executable: executable,
+                            arguments: ["--sandbox", "read-only", "--ask-for-approval", "never", "resume", threadId],
+                            environment: env)
+        if !success { releaseCodexThread() }
+        return success
+    }
+
+    private func releaseCodexThread() {
+        if let ownedCodexThread { session?.controller.terminalCodexThreads.remove(ownedCodexThread) }
+        ownedCodexThread = nil
     }
 
     func restart() {
         let dir = isRunning ? currentDirectory : (startedOnce ? currentDirectory : preferredDirectory)
+        guard ownedCodexThread == nil else { return }
         engine.detach()?.terminate(wait: false)
         isRunning = false
         start(in: dir)
@@ -364,7 +462,8 @@ final class TerminalSessionModel: ObservableObject {
 
     /// Stop the shell and its whole process tree (used on quit).
     func terminate(wait: Bool = true) {
-        engine.detach()?.terminate(wait: wait)
+        engine.detach()?.terminate(wait: wait || ownedCodexThread != nil)
+        releaseCodexThread()
         isRunning = false
     }
 
@@ -400,12 +499,23 @@ final class TerminalSessionModel: ObservableObject {
         renderNow()
     }
 
-    func renderNow() {
-        let changed = engine.withScreen { screen -> Bool in
-            let changed = renderer.render(screen, cursorShown: isRunning)
-            if let t = screen.title, !t.isEmpty, t != shellTitle { shellTitle = t }
-            return changed
+    func setViewMounted(_ mounted: Bool) {
+        guard isViewMounted != mounted else { return }
+        isViewMounted = mounted
+        if mounted, needsDeferredRender {
+            needsDeferredRender = false
+            renderNow()
         }
+    }
+
+    func renderNow() {
+        guard isViewMounted else {
+            needsDeferredRender = true
+            return
+        }
+        let snap = engine.snapshot(renderedGeneration: renderer.renderedGeneration, renderedFrozen: renderer.renderedFrozen)
+        let changed = renderer.render(snap, cursorShown: isRunning)
+        if let t = snap.title, !t.isEmpty, t != shellTitle { shellTitle = t }
         refreshCurrentDirectory(force: false)
         if changed { didRender?() }
     }
@@ -632,6 +742,7 @@ struct TerminalViewRepresentable: NSViewRepresentable {
             Self.pinToBottomIfNeeded(tv, scroll)
         }
         DispatchQueue.main.async {
+            model.setViewMounted(true)
             Self.applyResize(coordinator, model: model)
             Self.scrollToBottom(tv)
             if model.focusToken > 0 { tv.window?.makeFirstResponder(tv) }
@@ -652,6 +763,7 @@ struct TerminalViewRepresentable: NSViewRepresentable {
             MainActor.assumeIsolated {
                 model.didRender = nil
                 model.setFocused(false)
+                model.setViewMounted(false)
             }
         }
     }

@@ -5,7 +5,6 @@ import SwiftUI
 struct TopBarView: View {
     @EnvironmentObject var controller: WorkspaceController
     @EnvironmentObject var session: WindowSession
-    @ObservedObject var camera: CanvasCamera
     @State private var editingTitle = false
     @State private var titleDraft = ""
     @State private var showFolder = false
@@ -127,6 +126,22 @@ struct TopBarView: View {
                         }
                     }
                     PopoverDivider()
+                    if doc.defaultAgent == .codex || doc.codexSourceThreadId != nil {
+                        PopoverSectionHeader(title: "Codex access")
+                        PopoverRow(title: "Read Only", isSelected: doc.codexWorkspaceWrite != true, action: {
+                            controller.mutateCanvas(doc.id) { $0.codexWorkspaceWrite = nil }
+                        }) { Image(systemName: "lock").frame(width: 16) }
+                        PopoverRow(title: "Workspace Write", subtitle: "Restricts writes to this folder",
+                                   isSelected: doc.codexWorkspaceWrite == true, action: {
+                            controller.mutateCanvas(doc.id) { $0.codexWorkspaceWrite = true }
+                        }) { Image(systemName: "folder.badge.pencil").frame(width: 16) }
+                    }
+                    if let source = doc.codexSourceThreadId,
+                       let url = URL(string: "codex://threads/\(source)") {
+                        PopoverRow(title: "Open Original in Codex", action: { NSWorkspace.shared.open(url) }) {
+                            Image(systemName: "arrow.up.forward.app").frame(width: 16)
+                        }
+                    }
                     PopoverRow(title: "Change Folder…", trailingText: "⌘O", action: { showFolder = false; session.chooseWorkspaceFolder() }) {
                         Image(systemName: "folder.badge.gearshape").frame(width: 16).foregroundStyle(Theme.textSecondary)
                     }

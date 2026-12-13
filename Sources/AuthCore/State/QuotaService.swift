@@ -6,6 +6,7 @@ struct QuotaBucketSnapshot: Equatable, Sendable {
     var window: String          // e.g. "5h" | "weekly" | "unknown"
     var remainingFraction: Double?
     var resetTime: Date?
+    var group: String? = nil
     var isExhausted: Bool { (remainingFraction ?? 1) <= 0.0001 }
 }
 
@@ -44,6 +45,16 @@ struct ObservedRateLimitWindow: Equatable, Sendable {
     var observedAt: Date
 }
 
+enum RoutingQuota: Int {
+    case available, low, exhausted
+
+    init(remaining: Double) {
+        if remaining <= 0.0001 { self = .exhausted }
+        else if remaining <= 0.20 { self = .low }
+        else { self = .available }
+    }
+}
+
 @MainActor
 final class QuotaService: ObservableObject {
     @Published private(set) var antigravityQuota: AntigravityQuotaSnapshot?
@@ -51,6 +62,7 @@ final class QuotaService: ObservableObject {
     @Published private(set) var observedWindows: [AgentProvider: ObservedRateLimitWindow] = [:]
     @Published private(set) var isRefreshing = false
 
+    private var latestWindows: [AgentProvider: [String: ObservedRateLimitWindow]] = [:]
     private var lastAntigravityProbeAt: Date?
     private var lastClaudeScanAt: Date?
     private let ioQueue = DispatchQueue(label: "auth.quota.io", qos: .utility)
@@ -59,17 +71,20 @@ final class QuotaService: ObservableObject {
     nonisolated static let claudeMinScanInterval: TimeInterval = 45
 
     private var fileOffsets: [String: UInt64] = [:]
-    private var seenClaudeMessageIds: Set<String> = []
+    private var seenClaudeMessageHashes: Set<UInt64> = []
     private var accumulatedClaude = ClaudeAnalyticsSnapshot(scannedAt: Date())
 
     /// On-demand refresh: throttled to 5 minutes for `agy usage --json` so opening the modal is snappy
     /// and cold app launch stays at zero subprocess overhead.
     func refreshIfNeeded(agyBinaryPath: String?, force: Bool = false) {
         refreshClaudeAnalytics(force: force)
+        refreshAntigravityIfNeeded(agyBinaryPath: agyBinaryPath, force: force)
+    }
+
+    func refreshAntigravityIfNeeded(agyBinaryPath: String?, force: Bool = false) {
         let now = Date()
         if !force, let last = lastAntigravityProbeAt,
-           now.timeIntervalSince(last) < Self.antigravityMinRefreshInterval,
-           antigravityQuota != nil {
+           now.timeIntervalSince(last) < Self.antigravityMinRefreshInterval {
             return
         }
         guard !isRefreshing else { return }
@@ -77,21 +92,59 @@ final class QuotaService: ObservableObject {
     }
 
     func recordObservedWindow(provider: AgentProvider, windowLabel: String?, remainingFraction: Double?, resetAt: Date?) {
-        observedWindows[provider] = ObservedRateLimitWindow(
-            provider: provider,
-            windowLabel: windowLabel,
-            remainingFraction: remainingFraction,
-            resetAt: resetAt,
-            observedAt: Date()
-        )
+        guard let fraction = remainingFraction, fraction.isFinite else { return }
+        let window = ObservedRateLimitWindow(provider: provider, windowLabel: windowLabel,
+            remainingFraction: min(1, max(0, fraction)), resetAt: resetAt, observedAt: Date())
+        var windows = latestWindows[provider, default: [:]].filter { isCurrent($0.value, at: window.observedAt) }
+        windows[windowLabel ?? "account"] = window
+        latestWindows[provider] = windows
+        observedWindows[provider] = windows.values.filter { isCurrent($0, at: window.observedAt) }
+            .min { ($0.remainingFraction ?? 1) < ($1.remainingFraction ?? 1) }
+    }
+
+    private func isCurrent(_ window: ObservedRateLimitWindow, at now: Date) -> Bool {
+        (window.resetAt ?? window.observedAt.addingTimeInterval(900)) > now
+    }
+
+    func routingQuota(for provider: AgentProvider, model: AgentConfigChoice? = nil, now: Date = Date()) -> RoutingQuota {
+        if let model, provider == .antigravity, let snap = antigravityQuota {
+            return Self.modelQuota(model, in: snap, now: now)
+        }
+        let identity = model.map { "\($0.name) \($0.value)".lowercased() }
+        let fractions = latestWindows[provider, default: [:]].values.filter { window in
+            guard isCurrent(window, at: now) else { return false }
+            let family = provider == .claude ? UsageLimit.claudeFamily(for: window.windowLabel) : nil
+            if let family { return identity?.contains(family) == true }
+            return model == nil
+        }.compactMap(\.remainingFraction)
+        return RoutingQuota(remaining: fractions.min() ?? 1)
+    }
+
+    nonisolated static func modelQuota(_ model: AgentConfigChoice, in snapshot: AntigravityQuotaSnapshot, now: Date) -> RoutingQuota {
+        guard snapshot.errorMessage == nil else { return .available }
+        func normalized(_ value: String) -> String { String(value.lowercased().filter { $0.isLetter || $0.isNumber }) }
+        let identities = [normalized(model.name), normalized(model.value)]
+        let family: String?
+        if identities.contains(where: { $0.contains("gemini") }) {
+            family = "geminimodels"
+        } else if identities.contains(where: { id in ["claude", "gpt", "sonnet", "opus", "haiku"].contains(where: id.contains) }) {
+            family = "claudeandgptmodels"
+        } else {
+            family = nil
+        }
+        let matching = snapshot.buckets.filter { bucket in
+            let isNamed = identities.contains(normalized(bucket.name))
+            let isFamily = family != nil && bucket.group.map(normalized) == family
+            return (isNamed || isFamily) && (bucket.resetTime ?? snapshot.fetchedAt.addingTimeInterval(300)) > now
+        }
+        return RoutingQuota(remaining: matching.compactMap(\.remainingFraction).min() ?? 1)
     }
 
     private func probeAntigravityQuota(binaryPath: String?) {
         isRefreshing = true
         lastAntigravityProbeAt = Date()
-        let resolvedPath = BinaryResolver.resolve(.antigravity, override: binaryPath)
         ioQueue.async { [weak self] in
-            guard let path = resolvedPath else {
+            guard let path = BinaryResolver.resolve(.antigravity, override: binaryPath) else {
                 Task { @MainActor [weak self] in
                     self?.isRefreshing = false
                     self?.antigravityQuota = AntigravityQuotaSnapshot(
@@ -112,6 +165,7 @@ final class QuotaService: ObservableObject {
             let existingPath = env["PATH"] ?? "/usr/bin:/bin"
             env["PATH"] = "/opt/homebrew/bin:/usr/local/bin:\(NSHomeDirectory())/.local/bin:\(existingPath)"
             proc.environment = env
+            proc.standardInput = FileHandle.nullDevice
             proc.standardOutput = outPipe
             proc.standardError = errPipe
 
@@ -132,9 +186,26 @@ final class QuotaService: ObservableObject {
                 return
             }
 
+            // Drain pipes concurrently with wait so >64KB output cannot deadlock.
+            var outData = Data()
+            var errData = Data()
+            let readGroup = DispatchGroup()
+            readGroup.enter()
+            DispatchQueue.global(qos: .utility).async {
+                outData = outPipe.fileHandleForReading.readDataToEndOfFile()
+                readGroup.leave()
+            }
+            readGroup.enter()
+            DispatchQueue.global(qos: .utility).async {
+                errData = errPipe.fileHandleForReading.readDataToEndOfFile()
+                readGroup.leave()
+            }
+
             let finished = sem.wait(timeout: .now() + 20)
             if finished == .timedOut {
                 proc.terminate()
+                _ = sem.wait(timeout: .now() + 1)
+                _ = readGroup.wait(timeout: .now() + 2)
                 Task { @MainActor [weak self] in
                     self?.isRefreshing = false
                     self?.antigravityQuota = AntigravityQuotaSnapshot(
@@ -146,8 +217,9 @@ final class QuotaService: ObservableObject {
                 return
             }
 
-            let data = outPipe.fileHandleForReading.readDataToEndOfFile()
-            let parsed = Self.parseAntigravityUsageJSON(data)
+            _ = readGroup.wait(timeout: .now() + 2)
+            _ = errData
+            let parsed = Self.parseAntigravityUsageJSON(outData)
             Task { @MainActor [weak self] in
                 guard let self else { return }
                 self.isRefreshing = false
@@ -181,7 +253,7 @@ final class QuotaService: ObservableObject {
         let projectsRoot = FileManager.default.homeDirectoryForCurrentUser
             .appendingPathComponent(".claude/projects", isDirectory: true)
         let currentOffsets = fileOffsets
-        let currentSeen = seenClaudeMessageIds
+        let currentSeen = seenClaudeMessageHashes
         let currentSummary = accumulatedClaude
 
         ioQueue.async { [weak self] in
@@ -204,6 +276,7 @@ final class QuotaService: ObservableObject {
             }
 
             var filesCount = 0
+            let chunkBytes = 128 * 1024
             for case let url as URL in enumerator {
                 guard url.pathExtension.lowercased() == "jsonl" else { continue }
                 filesCount += 1
@@ -218,19 +291,47 @@ final class QuotaService: ObservableObject {
                       let fh = try? FileHandle(forReadingFrom: url) else { continue }
                 defer { try? fh.close() }
                 try? fh.seek(toOffset: startOffset)
-                let newData = fh.readDataToEndOfFile()
-                offsets[path] = startOffset + UInt64(newData.count)
-                if !newData.isEmpty {
-                    let delta = Self.parseClaudeJSONLData(newData, seenMessageIds: &seen)
-                    summary.inputTokens += delta.inputTokens
-                    summary.outputTokens += delta.outputTokens
-                    summary.cacheCreationTokens += delta.cacheCreationTokens
-                    summary.cacheReadTokens += delta.cacheReadTokens
-                    summary.estimatedCostUSD += delta.estimatedCostUSD
-                    for (model, toks) in delta.byModel {
-                        summary.byModel[model, default: 0] += toks
+
+                var pending = Data()
+                var bytesConsumed: UInt64 = 0
+                while true {
+                    let chunk: Data = autoreleasepool {
+                        (try? fh.read(upToCount: chunkBytes)) ?? Data()
+                    }
+                    if chunk.isEmpty { break }
+                    bytesConsumed += UInt64(chunk.count)
+                    pending.append(chunk)
+                    if let lastNL = pending.lastIndex(of: 0x0A) {
+                        let completeEnd = pending.index(after: lastNL)
+                        let lineBlock = Data(pending[pending.startIndex..<completeEnd])
+                        pending.removeSubrange(pending.startIndex..<completeEnd)
+                        autoreleasepool {
+                            let delta = Self.parseClaudeJSONLChunk(lineBlock, seenMessageHashes: &seen)
+                            summary.inputTokens += delta.inputTokens
+                            summary.outputTokens += delta.outputTokens
+                            summary.cacheCreationTokens += delta.cacheCreationTokens
+                            summary.cacheReadTokens += delta.cacheReadTokens
+                            summary.estimatedCostUSD += delta.estimatedCostUSD
+                            for (model, toks) in delta.byModel {
+                                summary.byModel[model, default: 0] += toks
+                            }
+                        }
                     }
                 }
+                if !pending.isEmpty {
+                    autoreleasepool {
+                        let delta = Self.parseClaudeJSONLChunk(pending, seenMessageHashes: &seen)
+                        summary.inputTokens += delta.inputTokens
+                        summary.outputTokens += delta.outputTokens
+                        summary.cacheCreationTokens += delta.cacheCreationTokens
+                        summary.cacheReadTokens += delta.cacheReadTokens
+                        summary.estimatedCostUSD += delta.estimatedCostUSD
+                        for (model, toks) in delta.byModel {
+                            summary.byModel[model, default: 0] += toks
+                        }
+                    }
+                }
+                offsets[path] = startOffset + bytesConsumed
             }
             summary.fileCount = filesCount
 
@@ -240,7 +341,7 @@ final class QuotaService: ObservableObject {
             Task { @MainActor [weak self] in
                 guard let self else { return }
                 self.fileOffsets = finalOffsets
-                self.seenClaudeMessageIds = finalSeen
+                self.seenClaudeMessageHashes = finalSeen
                 self.accumulatedClaude = finalSummary
                 self.claudeAnalytics = finalSummary
             }
@@ -280,11 +381,62 @@ final class QuotaService: ObservableObject {
                     name: name,
                     window: window,
                     remainingFraction: rem,
-                    resetTime: resetDate
+                    resetTime: resetDate,
+                    group: groupName
                 ))
             }
         }
         return AntigravityQuotaSnapshot(fetchedAt: Date(), buckets: buckets, errorMessage: nil)
+    }
+
+    nonisolated private static func fnv1a64(_ s: String) -> UInt64 {
+        var h: UInt64 = 0xcbf29ce484222325
+        for b in s.utf8 { h ^= UInt64(b); h &*= 0x100000001b3 }
+        return h
+    }
+
+    nonisolated static func parseClaudeJSONLChunk(_ data: Data, seenMessageHashes: inout Set<UInt64>) -> ClaudeAnalyticsSnapshot {
+        var snapshot = ClaudeAnalyticsSnapshot(scannedAt: Date())
+        var cursor = data.startIndex
+        while cursor < data.endIndex {
+            let nl = data[cursor...].firstIndex(of: 0x0A) ?? data.endIndex
+            if nl > cursor {
+                let slice = data[cursor..<nl]
+                if let obj = try? JSONSerialization.jsonObject(with: Data(slice)) as? [String: Any],
+                   let msg = obj["message"] as? [String: Any],
+                   (msg["role"] as? String) == "assistant" {
+                    let model = (msg["model"] as? String) ?? "claude"
+                    if model != "<synthetic>" {
+                        var isDuplicate = false
+                        if let msgId = msg["id"] as? String, !msgId.isEmpty {
+                            if !seenMessageHashes.insert(fnv1a64(msgId)).inserted { isDuplicate = true }
+                        }
+                        if !isDuplicate, let usage = msg["usage"] as? [String: Any] {
+                            let input = (usage["input_tokens"] as? Int) ?? 0
+                            let output = (usage["output_tokens"] as? Int) ?? 0
+                            let cacheCreate = (usage["cache_creation_input_tokens"] as? Int) ?? 0
+                            let cacheRead = (usage["cache_read_input_tokens"] as? Int) ?? 0
+
+                            snapshot.inputTokens += input
+                            snapshot.outputTokens += output
+                            snapshot.cacheCreationTokens += cacheCreate
+                            snapshot.cacheReadTokens += cacheRead
+                            snapshot.byModel[model, default: 0] += (input + output + cacheCreate + cacheRead)
+                            snapshot.estimatedCostUSD += estimateClaudeCostUSD(
+                                model: model,
+                                inputTokens: input,
+                                outputTokens: output,
+                                cacheCreationTokens: cacheCreate,
+                                cacheReadTokens: cacheRead
+                            )
+                        }
+                    }
+                }
+            }
+            if nl == data.endIndex { break }
+            cursor = data.index(after: nl)
+        }
+        return snapshot
     }
 
     nonisolated static func parseClaudeJSONLData(_ data: Data, seenMessageIds: inout Set<String>) -> ClaudeAnalyticsSnapshot {
@@ -363,12 +515,20 @@ final class QuotaService: ObservableObject {
         return "\(remaining)s"
     }
 
+    nonisolated private static let isoLock = NSLock()
+    nonisolated(unsafe) private static let isoFrac: ISO8601DateFormatter = {
+        let f = ISO8601DateFormatter()
+        f.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        return f
+    }()
+    nonisolated(unsafe) private static let isoBasic: ISO8601DateFormatter = {
+        let f = ISO8601DateFormatter()
+        f.formatOptions = [.withInternetDateTime]
+        return f
+    }()
+
     nonisolated private static func parseISO8601(_ str: String) -> Date? {
-        let f1 = ISO8601DateFormatter()
-        f1.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-        if let d = f1.date(from: str) { return d }
-        let f2 = ISO8601DateFormatter()
-        f2.formatOptions = [.withInternetDateTime]
-        return f2.date(from: str)
+        isoLock.lock(); defer { isoLock.unlock() }
+        return isoFrac.date(from: str) ?? isoBasic.date(from: str)
     }
 }

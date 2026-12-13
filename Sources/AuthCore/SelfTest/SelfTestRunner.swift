@@ -34,7 +34,7 @@ public enum SelfTestRunner {
         let ctx = Context()
         let phases: [String]
         switch phase {
-        case "all": phases = ["phase1", "phase2", "phase3", "phase5", "v2", "v3", "v5"]
+        case "all": phases = ["phase1", "phase2", "phase3", "phase5", "v2", "v3", "v5", "codex", "personal", "auto"]
         default: phases = [phase]
         }
         Task.detached {
@@ -47,9 +47,13 @@ public enum SelfTestRunner {
                 case "v2": runPhaseV2(ctx)
                 case "v3": runPhaseV3(ctx)
                 case "v5": runPhaseV5(ctx)
+                case "codex": await runCodex(ctx)
+                case "personal": await runPersonal(ctx)
+                case "auto": await runAuto(ctx)
+                case "codex-import": await runCodexImport(ctx)
                 case "live": await runLive(ctx)
                 default:
-                    print("Unknown self-test phase '\(p)'. Use phase1, phase2, phase3, phase5, v2, v3, v5, live or all.")
+                    print("Unknown self-test phase '\(p)'. Use phase1, phase2, phase3, phase5, v2, v3, v5, codex, codex-import, personal, auto, live or all.")
                     exit(2)
                 }
             }

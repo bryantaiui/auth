@@ -9,6 +9,7 @@ struct AgentIconView: View {
         switch provider {
         case .antigravity: AntigravityIcon(size: size)
         case .claude: ClaudeIcon(size: size)
+        case .codex: Image(systemName: "chevron.left.forwardslash.chevron.right").font(.system(size: size, weight: .semibold))
         }
     }
 }

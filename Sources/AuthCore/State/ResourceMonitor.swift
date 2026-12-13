@@ -12,11 +12,21 @@ final class ResourceMonitor: ObservableObject {
     @Published private(set) var agentMemoryMB: Double = 0
     @Published private(set) var cpuPercent: Double = 0
     @Published private(set) var fps: Double = 0
+    @Published private(set) var workers: [AgentProvider: WorkerMetrics] = [:]
+
+    struct WorkerMetrics: Equatable {
+        let pid: Int32
+        let memoryMB: Double
+        let cpuPercent: Double?
+    }
+
+    private var previousWorkers: [AgentProvider: (pid: Int32, seconds: Double)] = [:]
 
     private weak var controller: WorkspaceController?
     private var timer: Timer?
     private var displayLink: CADisplayLink?
     private var activeConsumers = 0
+    private var isOccluded = false
     private var frameCount = 0
     private var lastFrameTick = CACurrentMediaTime()
     private var lastCPUTime: Double = 0
@@ -31,20 +41,40 @@ final class ResourceMonitor: ObservableObject {
         guard activeConsumers == 1 else { return }
         sampleNow()
         let t = Timer(timeInterval: 1.0, repeats: true) { [weak self] _ in
-            MainActor.assumeIsolated { self?.sampleNow() }
+            MainActor.assumeIsolated {
+                guard let self, !self.isOccluded else { return }
+                self.sampleNow()
+            }
         }
+        t.tolerance = 0.2
         RunLoop.main.add(t, forMode: .common)
         timer = t
         startFPS(on: hostWindow ?? NSApp.keyWindow ?? NSApp.windows.first)
+        if isOccluded { displayLink?.isPaused = true }
     }
 
     func endObserving() {
         activeConsumers = max(0, activeConsumers - 1)
         guard activeConsumers == 0 else { return }
+        forceStop()
+    }
+
+    func forceStop() {
+        activeConsumers = 0
         timer?.invalidate()
         timer = nil
         displayLink?.invalidate()
         displayLink = nil
+    }
+
+    func setOccluded(_ occluded: Bool) {
+        isOccluded = occluded
+        displayLink?.isPaused = occluded
+        if !occluded && activeConsumers > 0 {
+            lastFrameTick = CACurrentMediaTime()
+            frameCount = 0
+            sampleNow()
+        }
     }
 
     private func startFPS(on window: NSWindow?) {
@@ -72,14 +102,29 @@ final class ResourceMonitor: ObservableObject {
 
     func sampleNow() {
         authMemoryMB = Self.currentProcessFootprintMB()
-        let pids = controller?.agents.childPids() ?? []
-        var childBytes: UInt64 = 0
-        for pid in pids {
-            childBytes += Self.processResidentBytes(pid: pid)
+        let pids = controller?.agents.workerPids() ?? [:]
+        var samples: [AgentProvider: WorkerMetrics] = [:]
+        var next: [AgentProvider: (pid: Int32, seconds: Double)] = [:]
+        let wall = ProcessInfo.processInfo.systemUptime
+        var timebase = mach_timebase_info_data_t()
+        mach_timebase_info(&timebase)
+        let factor = Double(timebase.numer) / Double(max(1, timebase.denom)) / 1_000_000_000
+        for (provider, pid) in pids {
+            var info = proc_taskinfo()
+            let size = Int32(MemoryLayout<proc_taskinfo>.size)
+            guard proc_pidinfo(pid, PROC_PIDTASKINFO, 0, &info, size) == size else { continue }
+            let seconds = (Double(info.pti_total_user) + Double(info.pti_total_system)) * factor
+            let elapsed = wall - lastWallTime
+            var percent: Double?
+            if let old = previousWorkers[provider], old.pid == pid, elapsed > 0, seconds >= old.seconds {
+                percent = (seconds - old.seconds) * 100 / elapsed
+            }
+            next[provider] = (pid, seconds)
+            samples[provider] = WorkerMetrics(pid: pid, memoryMB: Double(info.pti_resident_size) / (1024 * 1024), cpuPercent: percent)
         }
-        agentMemoryMB = Double(childBytes) / (1024 * 1024)
-
-        let wall = CFAbsoluteTimeGetCurrent()
+        previousWorkers = next
+        workers = samples
+        agentMemoryMB = samples.values.reduce(0) { $0 + $1.memoryMB }
         let cpu = Self.currentProcessCPUTimeSeconds()
         if lastWallTime > 0, wall > lastWallTime, cpu >= lastCPUTime {
             cpuPercent = ((cpu - lastCPUTime) / (wall - lastWallTime)) * 100.0
@@ -149,7 +194,7 @@ struct PerformanceHUDView: View {
         }
         .padding(.horizontal, 10)
         .padding(.vertical, 6)
-        .background(Capsule().fill(.regularMaterial))
+        .background(Capsule().fill(Theme.popoverBackground.opacity(0.94)))
         .overlay(Capsule().strokeBorder(Theme.cardBorder))
         .shadow(color: .black.opacity(0.14), radius: 6, y: 2)
         .onAppear { monitor.beginObserving(hostWindow: session.window) }

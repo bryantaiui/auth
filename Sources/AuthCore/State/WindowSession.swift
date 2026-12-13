@@ -8,6 +8,9 @@ enum RightPaneTool: Equatable, Hashable, Sendable {
     case terminal
     case data
     case diff
+    case inbox
+    case files
+    case library
     case splitCanvas(UUID)
 
     /// Persisted key (split canvases are not restored across launches).
@@ -18,6 +21,9 @@ enum RightPaneTool: Equatable, Hashable, Sendable {
         case .terminal: return "terminal"
         case .data: return "data"
         case .diff: return "diff"
+        case .inbox: return "inbox"
+        case .files: return "files"
+        case .library: return "library"
         case .splitCanvas: return "split"
         }
     }
@@ -28,6 +34,9 @@ enum RightPaneTool: Equatable, Hashable, Sendable {
         case "terminal": self = .terminal
         case "data": self = .data
         case "diff": self = .diff
+        case "inbox": self = .inbox
+        case "files": self = .files
+        case "library": self = .library
         default: self = .hub
         }
     }
@@ -39,6 +48,9 @@ enum RightPaneTool: Equatable, Hashable, Sendable {
         case .terminal: return "Terminal"
         case .data: return "Data"
         case .diff: return "Diff"
+        case .inbox: return "Inbox"
+        case .files: return "Files"
+        case .library: return "Library"
         case .splitCanvas: return "Split Canvas"
         }
     }
@@ -50,6 +62,9 @@ enum RightPaneTool: Equatable, Hashable, Sendable {
         case .terminal: return "terminal"
         case .data: return "cylinder.split.1x2"
         case .diff: return "doc.text.magnifyingglass"
+        case .inbox: return "tray"
+        case .files: return "doc.text"
+        case .library: return "bookmark"
         case .splitCanvas: return "rectangle.split.2x1"
         }
     }
@@ -100,6 +115,19 @@ enum BlockAlignMode: String, CaseIterable {
     case alignLeft, alignTop, horizontalRow, verticalColumn, matchWidth
 }
 
+/// High-frequency composer draft storage isolated from `WindowSession` so keystrokes
+/// never invalidate canvas cards, sidebars, or toolbars.
+@MainActor
+final class ComposerDraftStore: ObservableObject {
+    @Published var text: String = ""
+}
+
+/// Isolated zoom pill visibility so fade-in/fade-out doesn't invalidate `WindowSession` observers.
+@MainActor
+final class ZoomHUDState: ObservableObject {
+    @Published var visible: Bool = false
+}
+
 /// Per-window (or per-split-pane) view state over the shared `WorkspaceController`.
 ///
 /// Documents, streaming, agents and persistence are shared, so an edit or a live stream in one window
@@ -139,11 +167,23 @@ final class WindowSession: ObservableObject, Identifiable {
     }
     let camera = CanvasCamera()
     let zoom = ZoomState()
+    let composerDraft = ComposerDraftStore()
+    let zoomHUD = ZoomHUDState()
     @Published var composerAgent: AgentProvider
-    @Published var composerDraftText: String = ""
+    var composerDraftText: String {
+        get { composerDraft.text }
+        set { composerDraft.text = newValue }
+    }
     @Published var agentHandoffRequest: AgentHandoffRequest?
+    @Published var composerOverride: AgentRunChoice?
     @Published var paletteScope: CommandPaletteScope?
     @Published var showUsageModal: Bool = false
+    @Published var showCodexImport = false
+    @Published var focusGroup: CanvasGroup?
+    @Published var inspectedFile: FileInspection?
+    @Published var showComparisonSettings = false
+    @Published var showReviewFlow = false
+    @Published var reviewedBlockId: UUID?
     @Published var compareVariantGroupId: UUID?
     @Published var pendingReviewComments: [ReviewCommentChip] = []
     @Published var pendingCitations: [CitedExcerptChip] = []
@@ -163,7 +203,10 @@ final class WindowSession: ObservableObject, Identifiable {
     /// Briefly highlighted card ("Locate on Canvas").
     @Published var flashBlockId: UUID?
     /// Zoom pill visibility (auto-fades after zooming).
-    @Published var zoomPillVisible = false
+    var zoomPillVisible: Bool {
+        get { zoomHUD.visible }
+        set { zoomHUD.visible = newValue }
+    }
 
     lazy var terminal = TerminalSessionModel(session: self)
     lazy var palette = CommandPaletteModel(session: self)
@@ -214,6 +257,10 @@ final class WindowSession: ObservableObject, Identifiable {
         pendingReviewComments.removeAll()
         pendingCitations.removeAll()
         compareVariantGroupId = nil
+        focusGroup = nil
+        inspectedFile = nil
+        reviewedBlockId = nil
+        composerOverride = nil
         activeCanvasId = id
         controller.attentionManager.markCanvasViewed(id)
         controller.updateAttentionTracking()
@@ -289,8 +336,16 @@ final class WindowSession: ObservableObject, Identifiable {
 
     func setCanvasDefaultAgent(_ p: AgentProvider) {
         composerAgent = p
+        composerOverride = AgentRunChoice(provider: p, model: controller.defaultModel(for: p), effort: controller.defaultEffort(for: p))
         controller.agents.ensureCatalog(p)
         controller.mutateCanvas(activeCanvasId, touch: false) { $0.defaultAgent = p }
+    }
+
+    func setBranchRouting(_ routing: BranchRouting, from blockId: UUID) {
+        guard let cid = activeCanvasId, let block = activeCanvas?.block(blockId), !block.status.isActive else { return }
+        controller.recordUndo(in: cid, label: "Branch Routing")
+        controller.mutateBlock(cid, blockId) { $0.branchRouting = routing }
+        controller.saveNow(cid)
     }
 
     // MARK: Prompts
@@ -298,12 +353,14 @@ final class WindowSession: ObservableObject, Identifiable {
     /// Creates a block on this session's canvas (placed with this session's measured heights) and streams it.
     @discardableResult
     func submitPrompt(_ text: String, parentId: UUID?, agent: AgentProvider, model: String?, effort: String?,
-                      customPosition: CanvasPoint? = nil, focusedBlockIds: Set<UUID>? = nil) -> UUID? {
+                      customPosition: CanvasPoint? = nil, focusedBlockIds: Set<UUID>? = nil,
+                      useAuto: Bool = false, routingText: String? = nil) -> UUID? {
         guard let cid = activeCanvasId else { return nil }
         let focus = focusedBlockIds ?? focusedSelectionContextIds
         guard let id = controller.submitPrompt(text, in: cid, parentId: parentId, agent: agent, model: model,
                                                effort: effort, heights: camera.cardHeights,
-                                               customPosition: customPosition, focusedBlockIds: focus) else { return nil }
+                                               customPosition: customPosition, focusedBlockIds: focus,
+                                               useAuto: useAuto, routingText: routingText) else { return nil }
         focusedSelectionContextIds.removeAll()
         selectedBlockId = id
         return id
@@ -328,10 +385,12 @@ final class WindowSession: ObservableObject, Identifiable {
         inlineDraft = nil
     }
 
-    func submitInlineDraft(text: String, agent: AgentProvider, model: String?, effort: String?) {
+    func submitInlineDraft(text: String, agent: AgentProvider, model: String?, effort: String?,
+                           useAuto: Bool = false, routingText: String? = nil) {
         guard let draft = inlineDraft else { return }
         inlineDraft = nil
-        _ = submitPrompt(text, parentId: nil, agent: agent, model: model, effort: effort, customPosition: draft.worldPosition)
+        _ = submitPrompt(text, parentId: nil, agent: agent, model: model, effort: effort, customPosition: draft.worldPosition,
+                         useAuto: useAuto, routingText: routingText)
     }
 
     func submitInlineDraftBoth(text: String) {
@@ -508,6 +567,7 @@ final class WindowSession: ObservableObject, Identifiable {
     func closePalette() {
         guard paletteScope != nil else { return }
         paletteScope = nil
+        palette.close()
     }
 
     /// ⌘K — the composer for the current mode takes focus (the chat sidebar's when docked there).
@@ -522,10 +582,10 @@ final class WindowSession: ObservableObject, Identifiable {
     // MARK: Zoom pill
 
     func pingZoomPill() {
-        if !zoomPillVisible { withAnimation(.easeOut(duration: 0.15)) { zoomPillVisible = true } }
+        if !zoomHUD.visible { withAnimation(.easeOut(duration: 0.15)) { zoomHUD.visible = true } }
         zoomPillWork?.cancel()
         let work = DispatchWorkItem { [weak self] in
-            MainActor.assumeIsolated { withAnimation(.easeOut(duration: 0.4)) { self?.zoomPillVisible = false } }
+            MainActor.assumeIsolated { withAnimation(.easeOut(duration: 0.4)) { self?.zoomHUD.visible = false } }
         }
         zoomPillWork = work
         DispatchQueue.main.asyncAfter(deadline: .now() + 1.2, execute: work)
@@ -792,7 +852,7 @@ extension WindowSession {
             default: return
             }
         }
-        controller.uploadDataFiles(urls, to: id)
+        controller.uploadDataFilesAsync(urls, to: id)
     }
 
     /// Drag-and-drop of Finder files onto the canvas or composer.

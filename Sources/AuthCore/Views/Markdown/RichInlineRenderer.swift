@@ -72,7 +72,12 @@ enum InlineMarkdown {
         let (pathPart, line) = FileChipResolver.splitLineSuffix(raw)
         let name = (pathPart as NSString).lastPathComponent.isEmpty ? url.lastPathComponent : (pathPart as NSString).lastPathComponent
         var chip = AttributedString(name + (line.map { ":\($0)" } ?? ""))
-        chip.link = url
+        if let line, var components = URLComponents(url: url, resolvingAgainstBaseURL: false) {
+            components.fragment = "L\(line)"
+            chip.link = components.url ?? url
+        } else {
+            chip.link = url
+        }
         chip.foregroundColor = Theme.fileChipLink
         chip.font = mono ? .system(size: size * 0.9, weight: .medium, design: .monospaced) : .system(size: size, weight: .medium)
         return chip
@@ -194,7 +199,9 @@ enum RichInlineText {
     }
 
     /// Opens `file://` chips (⌥-click reveals in Finder); other links use the system handler.
-    static let openURL = OpenURLAction { url in
+    static let openURL = OpenURLAction { handleOpenURL($0) }
+
+    static func handleOpenURL(_ url: URL) -> OpenURLAction.Result {
         guard url.isFileURL else { return .systemAction }
         if NSEvent.modifierFlags.contains(.option) || !FileManager.default.fileExists(atPath: url.path) {
             let target = FileManager.default.fileExists(atPath: url.path) ? url : url.deletingLastPathComponent()
@@ -223,11 +230,11 @@ enum FileChipResolver {
     /// `Theme.swift:42` → ("Theme.swift", 42)
     static func splitLineSuffix(_ s: String) -> (String, Int?) {
         let parts = s.split(separator: ":", omittingEmptySubsequences: false)
-        if parts.count >= 2, let n = Int(parts.last!), !s.hasPrefix("file:") {
-            return (parts.dropLast().joined(separator: ":"), n)
-        }
         if parts.count >= 3, let n = Int(parts[parts.count - 2]), Int(parts.last!) != nil, !s.hasPrefix("file:") {
             return (parts.dropLast(2).joined(separator: ":"), n)
+        }
+        if parts.count >= 2, let n = Int(parts.last!), !s.hasPrefix("file:") {
+            return (parts.dropLast().joined(separator: ":"), n)
         }
         return (s, nil)
     }
@@ -244,19 +251,28 @@ enum FileChipResolver {
         if s.contains("://") || s.contains(" ") || s.contains("\n") { return nil }
         s = splitLineSuffix(s).0
         guard extensions.contains((s as NSString).pathExtension.lowercased()) else { return nil }
-        let fm = FileManager.default
         if s.hasPrefix("/") || s.hasPrefix("~") {
-            let p = (s as NSString).expandingTildeInPath
-            return fm.fileExists(atPath: p) ? URL(fileURLWithPath: p) : nil
+            let expanded = (s as NSString).expandingTildeInPath
+            let p = URL(fileURLWithPath: expanded).standardizedFileURL.path
+            let pResolved = URL(fileURLWithPath: expanded).resolvingSymlinksInPath().path
+            if let ws = workspace, !ws.isEmpty {
+                let index = WorkspaceFileIndex.shared.index(for: ws)
+                let base = (p as NSString).lastPathComponent.lowercased()
+                if let candidates = index[base],
+                   candidates.contains(p) || candidates.contains(pResolved) {
+                    return URL(fileURLWithPath: p)
+                }
+            }
+            return nil
         }
         guard let ws = workspace, !ws.isEmpty else { return nil }
         let rel = (ws as NSString).appendingPathComponent(s.hasPrefix("./") ? String(s.dropFirst(2)) : s)
         let standardized = URL(fileURLWithPath: rel).standardizedFileURL
-        if fm.fileExists(atPath: standardized.path) { return standardized }
-        // Bare file name (or a path suffix) somewhere in the workspace.
+        // Resolve strictly from non-blocking WorkspaceFileIndex (no synchronous main-thread disk stats).
         let index = WorkspaceFileIndex.shared.index(for: ws)
         let base = (s as NSString).lastPathComponent
         guard let candidates = index[base.lowercased()] else { return nil }
+        if candidates.contains(standardized.path) { return standardized }
         if !s.contains("/") { return candidates.first.map { URL(fileURLWithPath: $0) } }
         return candidates.first { $0.hasSuffix("/" + s) }.map { URL(fileURLWithPath: $0) }
     }
@@ -266,8 +282,19 @@ enum FileChipResolver {
 /// Strictly non-blocking on the main thread: cache misses trigger an async background walk.
 final class WorkspaceFileIndex: @unchecked Sendable {
     static let shared = WorkspaceFileIndex()
+    private static let ttl: TimeInterval = 120
+    private static let maxWorkspaces = 6
+
+    private struct Entry {
+        var built: Date
+        var lastUsed: Date
+        var version: Int
+        var map: [String: [String]]
+        var sortedPaths: [String]
+    }
+
     private let lock = NSLock()
-    private var entries: [String: (built: Date, version: Int, map: [String: [String]])] = [:]
+    private var entries: [String: Entry] = [:]
     private var inFlight: Set<String> = []
     private static let skip: Set<String> = [".git", "node_modules", ".build", "build", "DerivedData", "Pods", ".venv", "venv",
                                             "__pycache__", "dist", ".next", "target", ".swiftpm", ".idea", ".vscode"]
@@ -281,42 +308,77 @@ final class WorkspaceFileIndex: @unchecked Sendable {
     func index(for workspace: String) -> [String: [String]] {
         let now = Date()
         lock.lock()
-        let existing = entries[workspace]
-        let isFresh = existing.map { now.timeIntervalSince($0.built) < 20 } ?? false
+        if var existing = entries[workspace] {
+            existing.lastUsed = now
+            entries[workspace] = existing
+            let isFresh = now.timeIntervalSince(existing.built) < Self.ttl
+            let alreadyScanning = inFlight.contains(workspace)
+            if !isFresh && !alreadyScanning {
+                inFlight.insert(workspace)
+                lock.unlock()
+                DispatchQueue.global(qos: .utility).async { [weak self] in
+                    self?.rebuildInBackground(workspace)
+                }
+                return existing.map
+            }
+            lock.unlock()
+            return existing.map
+        }
         let alreadyScanning = inFlight.contains(workspace)
-        if !isFresh && !alreadyScanning {
+        if !alreadyScanning {
             inFlight.insert(workspace)
             lock.unlock()
             DispatchQueue.global(qos: .utility).async { [weak self] in
                 self?.rebuildInBackground(workspace)
             }
-            return existing?.map ?? [:]
+            return [:]
         }
         lock.unlock()
-        return existing?.map ?? [:]
+        return [:]
+    }
+
+    /// Non-blocking sorted unique path list for `@` composer autocomplete (returns cached paths & refreshes async).
+    func cachedPaths(for workspace: String) -> [String] {
+        _ = index(for: workspace)
+        lock.lock(); defer { lock.unlock() }
+        return entries[workspace]?.sortedPaths ?? []
     }
 
     /// Synchronous scan helper used by background workers and self-tests.
     func indexSync(for workspace: String) -> [String: [String]] {
-        let map = Self.scan(workspace: workspace)
+        let (map, sortedPaths) = Self.scan(workspace: workspace)
+        let now = Date()
         lock.lock()
-        let nextVer = (entries[workspace]?.version ?? 0) + 1
-        entries[workspace] = (Date(), nextVer, map)
+        let old = entries[workspace]
+        let nextVer = (old?.map == map) ? (old?.version ?? 1) : ((old?.version ?? 0) + 1)
+        entries[workspace] = Entry(built: now, lastUsed: now, version: nextVer, map: map, sortedPaths: sortedPaths)
+        evictIfNeededLocked()
         lock.unlock()
         return map
     }
 
     private func rebuildInBackground(_ workspace: String) {
-        let map = Self.scan(workspace: workspace)
+        let (map, sortedPaths) = Self.scan(workspace: workspace)
+        let now = Date()
         lock.lock()
-        let nextVer = (entries[workspace]?.version ?? 0) + 1
-        entries[workspace] = (Date(), nextVer, map)
+        let old = entries[workspace]
+        let nextVer = (old?.map == map) ? (old?.version ?? 1) : ((old?.version ?? 0) + 1)
+        entries[workspace] = Entry(built: now, lastUsed: now, version: nextVer, map: map, sortedPaths: sortedPaths)
+        evictIfNeededLocked()
         inFlight.remove(workspace)
         lock.unlock()
     }
 
-    private static func scan(workspace: String) -> [String: [String]] {
+    private func evictIfNeededLocked() {
+        while entries.count > Self.maxWorkspaces {
+            guard let oldestKey = entries.min(by: { $0.value.lastUsed < $1.value.lastUsed })?.key else { break }
+            entries.removeValue(forKey: oldestKey)
+        }
+    }
+
+    private static func scan(workspace: String) -> (map: [String: [String]], sortedPaths: [String]) {
         var map: [String: [String]] = [:]
+        var unique = Set<String>()
         let root = URL(fileURLWithPath: workspace)
         if let en = FileManager.default.enumerator(at: root, includingPropertiesForKeys: [.isDirectoryKey],
                                                    options: [.skipsHiddenFiles, .skipsPackageDescendants]) {
@@ -327,12 +389,14 @@ final class WorkspaceFileIndex: @unchecked Sendable {
                 let name = url.lastPathComponent
                 if Self.skip.contains(name) { en.skipDescendants(); continue }
                 if FileChipResolver.extensions.contains(url.pathExtension.lowercased()) {
-                    map[name.lowercased(), default: []].append(url.path)
+                    let path = url.path
+                    map[name.lowercased(), default: []].append(path)
+                    unique.insert(path)
                 }
             }
         }
         for k in map.keys { map[k]!.sort { $0.count < $1.count } } // shallowest match first
-        return map
+        return (map, unique.sorted())
     }
 }
 
@@ -424,11 +488,19 @@ enum InlineMath {
 
     private static func find(_ s: String, in c: [Character], from: Int) -> Int? {
         let p = Array(s)
-        guard from <= c.count - p.count else { return nil }
+        let pCount = p.count
+        guard pCount > 0, from <= c.count - pCount else { return nil }
         var i = from
-        while i <= c.count - p.count {
-            if c[i] == "\n" && c.indices.contains(i + 1) && c[i + 1] == "\n" { return nil }
-            if Array(c[i..<(i + p.count)]) == p { return i }
+        let limit = c.count - pCount
+        while i <= limit {
+            if c[i] == "\n" && i + 1 < c.count && c[i + 1] == "\n" { return nil }
+            var match = true
+            var k = 0
+            while k < pCount {
+                if c[i + k] != p[k] { match = false; break }
+                k += 1
+            }
+            if match { return i }
             i += 1
         }
         return nil
@@ -456,9 +528,16 @@ enum InlineMath {
         return nil
     }
 
+    private static let hexDigits: [Character] = Array("0123456789abcdef")
+
     private static func wrap(_ tex: String) -> String {
         if MathSyntaxDetector.needs2DRender(tex) {
-            let hex = tex.utf8.map { String(format: "%02x", $0) }.joined()
+            var hex = ""
+            hex.reserveCapacity(tex.utf8.count * 2)
+            for b in tex.utf8 {
+                hex.append(hexDigits[Int(b >> 4)])
+                hex.append(hexDigits[Int(b & 0x0f)])
+            }
             return String(InlineMarkdown.math2DOpen) + hex + String(InlineMarkdown.math2DClose)
         }
         let converted = convert(tex)

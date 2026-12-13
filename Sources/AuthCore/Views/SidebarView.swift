@@ -44,11 +44,16 @@ struct SidebarView: View {
             .help("New Canvas (⌘N)")
 
             ScrollView {
+                let grouped = Self.groupSummaries(controller.sortedSummaries)
+                let streamingIds = controller.streamingStore.activeCanvasIds
+                let permissionIds = Set(controller.pendingPermissions.map(\.canvasId))
+
                 LazyVStack(spacing: 2, pinnedViews: []) {
-                    let pinned = controller.pinnedSummaries
-                    if !pinned.isEmpty {
+                    if !grouped.pinned.isEmpty {
                         sectionHeader("Pinned")
-                        ForEach(pinned) { s in row(s) }
+                        ForEach(grouped.pinned) { s in
+                            row(s, isStreaming: streamingIds.contains(s.id), hasPendingPermission: permissionIds.contains(s.id))
+                        }
                     }
                     HStack {
                         Text("Canvases")
@@ -69,10 +74,11 @@ struct SidebarView: View {
                     .padding(.top, 14)
                     .padding(.bottom, 4)
 
-                    ForEach(controller.activeSummaries) { s in row(s) }
+                    ForEach(grouped.active) { s in
+                        row(s, isStreaming: streamingIds.contains(s.id), hasPendingPermission: permissionIds.contains(s.id))
+                    }
 
-                    let archived = controller.archivedSummaries
-                    if !archived.isEmpty {
+                    if !grouped.archived.isEmpty {
                         Button {
                             withAnimation(.easeOut(duration: 0.18)) { archivedExpanded.toggle() }
                         } label: {
@@ -80,7 +86,7 @@ struct SidebarView: View {
                                 Image(systemName: "chevron.right")
                                     .font(.system(size: 8.5, weight: .bold))
                                     .rotationEffect(.degrees(archivedExpanded ? 90 : 0))
-                                Text("Archived (\(archived.count))")
+                                Text("Archived (\(grouped.archived.count))")
                                     .font(Theme.font(12, weight: .regular))
                                 Spacer()
                             }
@@ -90,7 +96,9 @@ struct SidebarView: View {
                         }
                         .buttonStyle(.plain)
                         if archivedExpanded {
-                            ForEach(archived) { s in row(s) }
+                            ForEach(grouped.archived) { s in
+                                row(s, isStreaming: streamingIds.contains(s.id), hasPendingPermission: permissionIds.contains(s.id))
+                            }
                         }
                     }
                 }
@@ -121,8 +129,22 @@ struct SidebarView: View {
             .padding(.horizontal, 10).padding(.top, 14).padding(.bottom, 4)
     }
 
-    private func row(_ s: CanvasSummary) -> some View {
-        CanvasRow(summary: s, isActive: s.id == session.activeCanvasId, onDelete: { pendingDelete = s })
+    private static func groupSummaries(_ sorted: [CanvasSummary]) -> (pinned: [CanvasSummary], active: [CanvasSummary], archived: [CanvasSummary]) {
+        var pinned: [CanvasSummary] = []
+        var active: [CanvasSummary] = []
+        var archived: [CanvasSummary] = []
+        for s in sorted {
+            if s.isArchived { archived.append(s) }
+            else if s.isPinned { pinned.append(s) }
+            else { active.append(s) }
+        }
+        return (pinned, active, archived)
+    }
+
+    private func row(_ s: CanvasSummary, isStreaming: Bool, hasPendingPermission: Bool) -> some View {
+        CanvasRow(summary: s, isActive: s.id == session.activeCanvasId,
+                  isStreaming: isStreaming, hasPendingPermission: hasPendingPermission,
+                  onDelete: { pendingDelete = s })
     }
 }
 
@@ -131,19 +153,13 @@ struct CanvasRow: View {
     @EnvironmentObject var session: WindowSession
     let summary: CanvasSummary
     let isActive: Bool
+    let isStreaming: Bool
+    let hasPendingPermission: Bool
     var onDelete: () -> Void
     @State private var hovering = false
     @State private var draft = ""
     @State private var sidebarRenaming = false
     @FocusState private var focused: Bool
-
-    private var isStreaming: Bool {
-        controller.documents[summary.id]?.blocks.contains(where: { $0.status.isActive }) == true
-    }
-
-    private var hasPendingPermission: Bool {
-        controller.pendingPermissions.contains(where: { $0.canvasId == summary.id })
-    }
 
     private var attention: CanvasAttentionState {
         controller.attentionManager.attentionState(

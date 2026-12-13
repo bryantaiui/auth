@@ -15,9 +15,10 @@ struct BlockPageView: View {
                 ScrollView(.vertical) {
                     VStack(alignment: .leading, spacing: 22) {
                         PageMetaHeader(block: block)
+                        ReviewFlowBanner(block: block)
                         PromptBlockView(text: block.promptText)
                         if block.status.isActive, let buf = controller.streamingStore.buffer(for: block.id) {
-                            LiveStreamingPageBody(buffer: buf, block: block, workspace: doc.workspacePath) {
+                            LiveStreamingPageBody(buffer: buf, block: block, workspace: block.worktreePath ?? doc.workspacePath) {
                                 session.restartAndRetryBlock(block.id)
                             }
                         } else {
@@ -26,16 +27,19 @@ struct BlockPageView: View {
                             }
                             response(block)
                         }
-                        if !block.toolCalls.isEmpty {
-                            VStack(alignment: .leading, spacing: 8) {
-                                ForEach(block.toolCalls) { tool in
-                                    ToolCallCardView(tool: tool, workspace: doc.workspacePath)
-                                }
-                            }
+                        if block.status.isActive || !block.toolCalls.isEmpty || block.checkpointBeforeRef != nil {
+                            TurnActivityView(block: block, workspace: block.worktreePath ?? doc.workspacePath,
+                                review: block.checkpointBeforeRef == nil ? nil : {
+                                    session.reviewedBlockId = block.id
+                                    session.openRightPane(.diff)
+                                })
                         }
                         statusNotes(block)
                         if !children.isEmpty { branchChips(children) }
                     }
+                    .environment(\.inspectMarkdownFile, { path, line in
+                        session.inspectFile(path: path, line: line, relativeTo: block.worktreePath ?? doc.workspacePath)
+                    })
                     .frame(maxWidth: Theme.readingWidth, alignment: .leading)
                     .padding(.horizontal, 40)
                     .padding(.top, 30)
@@ -54,7 +58,7 @@ struct BlockPageView: View {
 
     @ViewBuilder private func response(_ block: BlockNode) -> some View {
         if !block.responseMarkdown.isEmpty {
-            MarkdownContentView(markdown: block.responseMarkdown, workspace: session.activeCanvas?.workspacePath)
+            MarkdownContentView(markdown: block.responseMarkdown, workspace: block.worktreePath ?? session.activeCanvas?.workspacePath)
         } else if block.status.isActive {
             HStack(spacing: 8) {
                 ProgressView().controlSize(.small)
@@ -111,10 +115,11 @@ struct BlockPageView: View {
                                actionTitle: hasChildren ? "Branch" : "Send",
                                actionIcon: hasChildren ? "arrow.triangle.branch" : "arrow.up",
                                initialAgent: block.agent,
-                               autofocus: false,
+                               autofocus: false, routingParentId: block.id,
                                respondsToFocusShortcut: session.isPageMode,
-                               onSubmit: { text, agent, model, effort in
-                                   session.submitFollowUp(from: block.id, text: text, agent: agent, model: model, effort: effort)
+                               onSubmit: { text, choice, raw in
+                                   session.submitFollowUp(from: block.id, text: text, agent: choice?.provider ?? session.composerAgent, model: choice?.model, effort: choice?.effort,
+                                               useAuto: choice == nil, routingText: raw)
                                },
                                onStop: { session.stopBlock(block.id) })
         }
@@ -143,13 +148,19 @@ struct PageMetaHeader: View {
         HStack(spacing: 8) {
             HStack(spacing: 5) {
                 AgentIconView(provider: block.agent, size: 13)
-                Text(block.agent.displayName).font(Theme.font(12, weight: .semibold))
+                Text(block.autoIntent == nil ? block.agent.displayName : "Auto · \(block.agent.displayName)").font(Theme.font(12, weight: .semibold))
             }
             .foregroundStyle(Theme.agentColor(block.agent))
             .padding(.horizontal, 8).padding(.vertical, 3)
             .background(Capsule().fill(Theme.agentColor(block.agent).opacity(0.12)))
             if let m = block.modelName ?? block.modelId { chip(m, "cpu") }
             if let e = block.effortLevel { chip(e.capitalized, "brain") }
+            if let previous = block.autoSwitchedFrom {
+                Image(systemName: "arrow.triangle.branch")
+                    .foregroundStyle(Theme.textTertiary)
+                    .accessibilityLabel("Switched from \(previous.displayName)")
+                    .help("Auto switched from \(previous.displayName) before work started.")
+            }
             if let used = block.tokenUsed, let size = block.tokenLimit, size > 0 {
                 chip("\(Self.compact(used)) / \(Self.compact(size))", "gauge.with.dots.needle.33percent")
                     .help("Context window used")
@@ -204,26 +215,27 @@ struct PageMetaHeader: View {
             .foregroundStyle(Theme.textTertiary)
             .help("Cite this card in composer")
             if !block.status.isActive {
-                let targetAgent = block.agent.opposite
-                Button {
-                    if NSEvent.modifierFlags.contains(.option) {
-                        session.quickAgentHandoff(from: block.id)
-                    } else {
-                        session.prepareAgentHandoff(from: block.id)
+                Menu {
+                    ForEach(AgentProvider.allCases.filter { $0 != block.agent }) { target in
+                        Button(target.displayName) { session.prepareAgentHandoff(from: block.id, to: target) }
+                    }
+                    Divider()
+                    Menu("Run Immediately") {
+                        ForEach(AgentProvider.allCases.filter { $0 != block.agent }) { target in
+                            Button(target.displayName) { session.quickAgentHandoff(from: block.id, to: target) }
+                        }
                     }
                 } label: {
-                    HStack(spacing: 5) {
-                        AgentIconView(provider: targetAgent, size: 11)
-                        Text("Continue with \(targetAgent.displayName)")
-                            .font(.system(size: 11.5, weight: .medium))
-                    }
-                    .foregroundStyle(Theme.textSecondary)
-                    .padding(.horizontal, 8).padding(.vertical, 3)
-                    .background(Capsule().fill(Theme.subtleFill))
-                    .contentShape(Capsule())
+                    Text("Continue with…")
+                        .font(Theme.font(11.5, weight: .medium))
+                        .foregroundStyle(Theme.textSecondary)
+                        .padding(.horizontal, 8).padding(.vertical, 3)
+                        .background(Capsule().fill(Theme.subtleFill))
                 }
-                .buttonStyle(.plain)
-                .help("Hand off to \(targetAgent.displayName) with diffs & tool context (⌥-click: run immediately)")
+                .menuStyle(.borderlessButton)
+                .menuIndicator(.hidden)
+                .fixedSize()
+                .help("Continue with another agent")
             }
             Button { showColors = true } label: {
                 Group {
@@ -381,11 +393,11 @@ struct ErrorCard: View {
                         .buttonStyle(.borderedProminent)
                 }
                 if kind.supportsOppositeAgentHandoff {
-                    Button("Continue with \(block.agent.opposite.displayName)") {
-                        session.prepareAgentHandoff(from: block.id)
+                    Menu("Continue with…") {
+                        ForEach(AgentProvider.allCases.filter { $0 != block.agent }) { target in
+                            Button(target.displayName) { session.prepareAgentHandoff(from: block.id, to: target) }
+                        }
                     }
-                    .buttonStyle(.borderedProminent)
-                    .tint(Theme.accent)
                 }
                 Button("Retry") { session.retryBlock(block.id) }
                     .buttonStyle(.bordered)
@@ -410,7 +422,8 @@ struct LiveStreamingPageBody: View {
                 ThinkingDrawer(text: buffer.thinkingText, isLive: block.status == .streaming && buffer.responseMarkdown.isEmpty)
             }
             if !buffer.responseMarkdown.isEmpty {
-                MarkdownContentView(markdown: buffer.responseMarkdown, workspace: workspace)
+                MarkdownContentView(markdown: buffer.responseMarkdown, workspace: workspace, isStreaming: true)
+                    .equatable()
             } else {
                 HStack(spacing: 8) {
                     ProgressView().controlSize(.small)

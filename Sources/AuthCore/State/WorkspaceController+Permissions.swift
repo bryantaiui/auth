@@ -14,6 +14,8 @@ extension WorkspaceController {
         }
         req.canvasId = owner.canvas
         req.blockId = owner.block
+        streamingStore.buffer(for: owner.block)?.hasTurnActivity = true
+        streamingStore.buffer(for: owner.block)?.hasNonMessageActivity = true
         streamingStore.touchActivity(for: owner.block)
 
         // Make sure the tool card exists so the banner and audit pill have a home.
@@ -26,7 +28,7 @@ extension WorkspaceController {
             }
         }
 
-        if Self.shouldAutoApprove(
+        if req.provider != .codex, Self.shouldAutoApprove(
             policy: doc.permissionPolicy,
             kind: req.kind,
             locations: req.locations,
@@ -83,6 +85,15 @@ extension WorkspaceController {
             agents.respondPermission(req, optionId: nil)
             restoreStreamingStatus(for: req)
         }
+        updateAttentionTracking()
+    }
+
+    func clearResolvedCodexRequest(threadId: String, rpcId: JSONValue) {
+        guard let index = pendingPermissions.firstIndex(where: {
+            $0.provider == .codex && $0.sessionId == threadId && $0.rpcId == rpcId
+        }) else { return }
+        let request = pendingPermissions.remove(at: index)
+        restoreStreamingStatus(for: request)
         updateAttentionTracking()
     }
 

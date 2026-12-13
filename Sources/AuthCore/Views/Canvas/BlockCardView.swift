@@ -4,8 +4,8 @@ import SwiftUI
 /// Card for one prompt + full AI response on the 2D canvas. Auto-height cards grow to their full
 /// content (never clamped by the viewport); custom-height cards scroll their body inside the card.
 struct BlockCardView: View, Equatable {
-    @EnvironmentObject var controller: WorkspaceController
-    @EnvironmentObject var session: WindowSession
+    let controller: WorkspaceController
+    let session: WindowSession
     let block: BlockNode
     let isSelected: Bool
     let isOnActivePath: Bool
@@ -13,6 +13,8 @@ struct BlockCardView: View, Equatable {
     var workspace: String? = nil
     var isOccluded: Bool = false
     var isConnectTarget: Bool = false
+    var isLowDetail: Bool = false
+    var isHiddenByPage: Bool = false
     let interactionScale: () -> Double
     let currentHeights: () -> [UUID: CGFloat]
     let onHeightMeasured: (UUID, CGFloat) -> Void
@@ -27,6 +29,8 @@ struct BlockCardView: View, Equatable {
             && lhs.workspace == rhs.workspace
             && lhs.isOccluded == rhs.isOccluded
             && lhs.isConnectTarget == rhs.isConnectTarget
+            && lhs.isLowDetail == rhs.isLowDetail
+            && lhs.isHiddenByPage == rhs.isHiddenByPage
     }
 
     @State private var hovering = false
@@ -40,6 +44,7 @@ struct BlockCardView: View, Equatable {
     @State private var resizeOrigin: (position: CanvasPoint, size: CGSize)?
     @State private var resizeUndoSnapshot: CanvasSnapshot?
     @State private var scrollContentHeight: CGFloat = 0
+    @State private var lastReportedHeight: CGFloat = 0
 
     private var cardWidth: CGFloat { TreeLayoutEngine.width(for: block) }
     private var customHeight: CGFloat? { TreeLayoutEngine.customHeight(for: block) }
@@ -47,13 +52,7 @@ struct BlockCardView: View, Equatable {
     private var shape: RoundedRectangle { RoundedRectangle(cornerRadius: Theme.cardRadius, style: .continuous) }
 
     var body: some View {
-        sized
-            .background(cardSurface)
-            .overlay(shape.strokeBorder(borderColor, lineWidth: (isSelected || isConnectTarget) ? 2.0 : 1))
-            .contentShape(shape)
-            .overlay { resizeHandles }
-            .overlay { connectorPorts }
-            .overlay(alignment: .trailing) { branchButton }
+        cardContent
             .onHover {
                 hovering = $0
                 onHoverChange(block.id, $0)
@@ -76,6 +75,11 @@ struct BlockCardView: View, Equatable {
                     }
                     return
                 }
+                let window = session.window ?? NSApp.keyWindow
+                if let editor = window?.firstResponder as? ComposerTextView.SendingTextView,
+                   !editor.hasMarkedText() {
+                    window?.makeFirstResponder(nil)
+                }
                 let mods = NSEvent.modifierFlags
                 if mods.contains(.command) || mods.contains(.shift) {
                     session.toggleSelect(block.id)
@@ -91,6 +95,64 @@ struct BlockCardView: View, Equatable {
                         .environmentObject(session)
                 }
             }
+    }
+
+    @ViewBuilder private var cardContent: some View {
+        if isLowDetail {
+            lowDetailSurface
+        } else {
+            sized
+                .background(cardSurface)
+                .overlay(shape.strokeBorder(borderColor, lineWidth: (isSelected || isConnectTarget) ? 2.0 : 1))
+                .contentShape(shape)
+                .overlay {
+                    if isSelected || hovering || activeEdge != nil {
+                        resizeHandles
+                    }
+                }
+                .overlay { connectorPorts }
+                .overlay(alignment: .trailing) { branchButton }
+        }
+    }
+
+    private var lowDetailSurface: some View {
+        let estH = customHeight ?? max(TreeLayoutEngine.cardHeight, currentHeights()[block.id] ?? TreeLayoutEngine.cardHeight)
+        return VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 6) {
+                AgentIconView(provider: block.agent, size: 14)
+                Text(block.autoIntent == nil ? block.agent.displayName : "Auto · \(block.agent.displayName)")
+                    .font(Theme.font(11.5, weight: .semibold))
+                    .foregroundStyle(Theme.agentColor(block.agent))
+                Spacer(minLength: 4)
+                StatusIndicator(status: block.status, isOccluded: isOccluded || isHiddenByPage)
+                if isSelected || hovering { openPageButton }
+            }
+            Text(block.promptText)
+                .font(Theme.font(14, weight: .semibold))
+                .foregroundStyle(Theme.textPrimary)
+                .lineLimit(3)
+            if !block.responseMarkdown.isEmpty {
+                Text(String(block.responseMarkdown.prefix(160)))
+                    .font(.system(size: 12.5))
+                    .foregroundStyle(Theme.textSecondary)
+                    .lineLimit(4)
+            }
+            Spacer(minLength: 0)
+        }
+        .padding(14)
+        .frame(width: cardWidth, height: estH, alignment: .topLeading)
+        .background(
+            ZStack(alignment: .top) {
+                shape.fill(Theme.cardBackground)
+                if let tint {
+                    shape.fill(tint.fill)
+                    Rectangle().fill(tint.accent).frame(height: 2.5)
+                }
+            }
+            .clipShape(shape)
+        )
+        .overlay(shape.strokeBorder(borderColor, lineWidth: (isSelected || isConnectTarget) ? 2.0 : 1))
+        .contentShape(shape)
     }
 
     // MARK: Height modes
@@ -133,8 +195,23 @@ struct BlockCardView: View, Equatable {
             .background(
                 GeometryReader { g in
                     Color.clear
-                        .onAppear { onHeightMeasured(block.id, g.size.height) }
-                        .onChange(of: g.size.height) { _, h in onHeightMeasured(block.id, h) }
+                        .onAppear {
+                            lastReportedHeight = g.size.height
+                            if !isHiddenByPage { onHeightMeasured(block.id, g.size.height) }
+                        }
+                        .onChange(of: g.size.height) { _, h in
+                            guard !isHiddenByPage else { return }
+                            let minDelta: CGFloat = block.status.isActive ? 20 : 0.5
+                            if abs(h - lastReportedHeight) >= minDelta {
+                                lastReportedHeight = h
+                                onHeightMeasured(block.id, h)
+                            }
+                        }
+                        .onChange(of: isHiddenByPage) { _, hidden in
+                            if !hidden, lastReportedHeight > 0 {
+                                onHeightMeasured(block.id, lastReportedHeight)
+                            }
+                        }
                 }
             )
         }
@@ -165,7 +242,7 @@ struct BlockCardView: View, Equatable {
 
     @ViewBuilder private var responseBody: some View {
         if block.status.isActive, let buf = controller.streamingStore.buffer(for: block.id) {
-            LiveStreamingCardBody(buffer: buf, block: block, workspace: workspace) {
+            LiveStreamingCardBody(buffer: buf, block: block, workspace: workspace, isPaused: isOccluded || isHiddenByPage) {
                 session.restartAndRetryBlock(block.id)
             }
         } else {
@@ -179,7 +256,7 @@ struct BlockCardView: View, Equatable {
             }
             if !block.responseMarkdown.isEmpty {
                 MarkdownContentView(markdown: block.responseMarkdown, bodySize: 13, selectable: false,
-                                    workspace: workspace)
+                                    allowHorizontalScroll: false, workspace: workspace)
                     .equatable()
                     .frame(maxWidth: .infinity, alignment: .leading)
             } else {
@@ -196,7 +273,7 @@ struct BlockCardView: View, Equatable {
     private var header: some View {
         HStack(spacing: 6) {
             AgentIconView(provider: block.agent, size: 14)
-            Text(block.agent.displayName)
+            Text(block.autoIntent == nil ? block.agent.displayName : "Auto · \(block.agent.displayName)")
                 .font(Theme.font(11.5, weight: .semibold))
                 .foregroundStyle(Theme.agentColor(block.agent))
             if let model = block.modelName ?? block.modelId {
@@ -219,16 +296,22 @@ struct BlockCardView: View, Equatable {
             if let tint {
                 Circle().fill(tint.accent).frame(width: 8, height: 8).help(block.cardColor.label)
             }
-            Button { session.enterPage(block.id) } label: {
-                Image(systemName: "arrow.up.left.and.arrow.down.right")
-                    .font(.system(size: 10, weight: .semibold))
-                    .frame(width: 22, height: 22)
-                    .background(Circle().fill(Theme.subtleFill))
-            }
-            .buttonStyle(.plain)
-            .foregroundStyle(hovering || isSelected ? Theme.textPrimary : Theme.textTertiary)
-            .help("Open Full Page (double-click)")
+            openPageButton
         }
+    }
+
+    private var openPageButton: some View {
+        Button { session.enterPage(block.id) } label: {
+            Image(systemName: "arrow.up.left.and.arrow.down.right")
+                .font(.system(size: 10, weight: .semibold))
+                .frame(width: 22, height: 22)
+                .background(Circle().fill(Theme.subtleFill))
+                .contentShape(Circle())
+        }
+        .buttonStyle(.plain)
+        .foregroundStyle(hovering || isSelected ? Theme.textPrimary : Theme.textTertiary)
+        .accessibilityLabel("Open Full Page")
+        .help("Open Full Page (double-click or Return)")
     }
 
     @ViewBuilder private var footer: some View {
@@ -303,6 +386,10 @@ struct BlockCardView: View, Equatable {
 
     @ViewBuilder private var contextMenu: some View {
         Button { session.enterPage(block.id) } label: { Label("Open Full Page", systemImage: "arrow.up.left.and.arrow.down.right") }
+        Button { session.toggleBookmark(block.id) } label: { Label("Toggle Bookmark", systemImage: "bookmark") }
+        if block.agent == .codex, block.ownsSessionTip, !block.status.isActive, block.acpSessionId != nil {
+            Button { session.resumeCodexInTerminal(block) } label: { Label("Resume Codex in Terminal", systemImage: "terminal") }
+        }
         Button { showBranchComposer = true } label: { Label("Branch Follow-Up…", systemImage: "arrow.triangle.branch") }
             .disabled(block.status.isActive)
         Button { session.select(block.id); showColorPopover = true } label: { Label("Appearance & Color…", systemImage: "paintpalette") }
@@ -586,9 +673,10 @@ struct QuickBranchComposer: View {
                 .lineLimit(1)
             PromptComposerView(placeholder: "Ask a follow-up on this branch…", isStreaming: false,
                                actionTitle: "Branch", actionIcon: "arrow.triangle.branch",
-                               initialAgent: parent.agent, compact: true,
-                               onSubmit: { text, agent, model, effort in
-                                   if let id = session.submitPrompt(text, parentId: parent.id, agent: agent, model: model, effort: effort) {
+                               initialAgent: parent.agent, compact: true, routingParentId: parent.id,
+                               onSubmit: { text, choice, raw in
+                                   if let id = session.submitPrompt(text, parentId: parent.id, agent: choice?.provider ?? session.composerAgent, model: choice?.model, effort: choice?.effort,
+                                               useAuto: choice == nil, routingText: raw) {
                                        session.centerOn(id, animated: true)
                                    }
                                    onDone()
@@ -605,6 +693,7 @@ struct LiveStreamingCardBody: View {
     @ObservedObject var buffer: StreamingBlockBuffer
     let block: BlockNode
     let workspace: String?
+    var isPaused: Bool = false
     let onRestart: () -> Void
 
     var body: some View {
@@ -617,9 +706,14 @@ struct LiveStreamingCardBody: View {
                 }
                 .foregroundStyle(Theme.textTertiary)
             }
-            if !buffer.responseMarkdown.isEmpty {
+            if isPaused {
+                Text(buffer.responseMarkdown.isEmpty ? "Streaming…" : "Streaming (\(buffer.responseMarkdown.count) chars)…")
+                    .font(.system(size: 12.5))
+                    .foregroundStyle(Theme.textTertiary)
+                    .frame(maxWidth: .infinity, alignment: .topLeading)
+            } else if !buffer.responseMarkdown.isEmpty {
                 MarkdownContentView(markdown: buffer.responseMarkdown, bodySize: 13, selectable: false,
-                                    workspace: workspace)
+                                    allowHorizontalScroll: false, workspace: workspace, isStreaming: true)
                     .equatable()
                     .frame(maxWidth: .infinity, alignment: .leading)
             } else {

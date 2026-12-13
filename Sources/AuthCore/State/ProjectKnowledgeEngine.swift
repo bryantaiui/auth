@@ -104,6 +104,31 @@ enum ProjectKnowledgeEngine {
         return Array(results.prefix(maxItems))
     }
 
+    private static let globalSkillsLock = NSLock()
+    nonisolated(unsafe) private static var cachedGlobalSkillsEntry: (built: Date, items: [ProjectKnowledgeItem])?
+    nonisolated(unsafe) private static var globalSkillsInFlight = false
+
+    static func cachedUserGlobalSkills(ttl: TimeInterval = 120) -> [ProjectKnowledgeItem] {
+        let now = Date()
+        globalSkillsLock.lock()
+        let existing = cachedGlobalSkillsEntry
+        let isFresh = existing.map { now.timeIntervalSince($0.built) < ttl } ?? false
+        if !isFresh && !globalSkillsInFlight {
+            globalSkillsInFlight = true
+            globalSkillsLock.unlock()
+            DispatchQueue.global(qos: .utility).async {
+                let items = scanUserGlobalSkills()
+                globalSkillsLock.lock()
+                cachedGlobalSkillsEntry = (Date(), items)
+                globalSkillsInFlight = false
+                globalSkillsLock.unlock()
+            }
+            return existing?.items ?? []
+        }
+        globalSkillsLock.unlock()
+        return existing?.items ?? []
+    }
+
     static func scanUserGlobalSkills(existingIds: Set<String> = []) -> [ProjectKnowledgeItem] {
         let home = FileManager.default.homeDirectoryForCurrentUser.resolvingSymlinksInPath()
         var out: [ProjectKnowledgeItem] = []
@@ -131,7 +156,7 @@ enum ProjectKnowledgeEngine {
                 if prefixes.contains(where: { lower.hasPrefix($0) }), seen.insert(lower).inserted {
                     let shortTitle = line.count > 48 ? String(line.prefix(47)) + "…" : line
                     out.append(ProjectKnowledgeItem(
-                        id: "lesson:\(lower.hashValue)",
+                        id: "lesson:\(fnv1a64Hex(lower))",
                         kind: .learnedLesson,
                         title: shortTitle,
                         sourcePath: nil,
@@ -142,6 +167,12 @@ enum ProjectKnowledgeEngine {
             }
         }
         return out
+    }
+
+    private static func fnv1a64Hex(_ s: String) -> String {
+        var h: UInt64 = 0xcbf29ce484222325
+        for b in s.utf8 { h ^= UInt64(b); h &*= 0x100000001b3 }
+        return String(h, radix: 16)
     }
 
     // MARK: - Safe filesystem helpers

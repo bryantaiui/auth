@@ -26,6 +26,7 @@ final class LocalPTYSession: @unchecked Sendable {
     private var closed = false
     private var reaped = false
     private var exitStatus: Int32?
+    private var readBuffer = [UInt8](repeating: 0, count: 65_536)
 
     /// Called on the PTY read queue with raw output bytes.
     var onOutput: (@Sendable (Data) -> Void)?
@@ -93,12 +94,11 @@ final class LocalPTYSession: @unchecked Sendable {
     }
 
     private func drain() {
-        var buffer = [UInt8](repeating: 0, count: 65_536)
         var collected = Data()
         while true {
-            let n = buffer.withUnsafeMutableBytes { read(masterFD, $0.baseAddress, $0.count) }
+            let n = readBuffer.withUnsafeMutableBytes { read(masterFD, $0.baseAddress, $0.count) }
             if n > 0 {
-                collected.append(buffer, count: n)
+                collected.append(readBuffer, count: n)
                 if collected.count > 1_048_576 { break }
                 continue
             }
@@ -242,13 +242,13 @@ final class LocalPTYSession: @unchecked Sendable {
 
 // MARK: - Terminal screen model (VT100 / xterm subset)
 
-enum TermColor: Equatable, Sendable {
+enum TermColor: Hashable, Sendable {
     case `default`
     case indexed(UInt8)
     case rgb(UInt8, UInt8, UInt8)
 }
 
-struct TermStyle: Equatable, Sendable {
+struct TermStyle: Hashable, Sendable {
     var fg: TermColor = .default
     var bg: TermColor = .default
     var bold = false
@@ -713,7 +713,10 @@ final class TerminalScreen {
         guard row >= 0, row < rows, col >= 0, col < cols else { return }
         let li = index(ofScreenRow: row)
         if lines[li].count <= col {
-            lines[li].append(contentsOf: Array(repeating: TermCell.blank, count: col - lines[li].count + 1))
+            lines[li].reserveCapacity(col + 1)
+            while lines[li].count <= col {
+                lines[li].append(.blank)
+            }
         }
         lines[li][col] = cell
     }
@@ -779,7 +782,12 @@ final class TerminalScreen {
     }
 
     private func blankLine() -> [TermCell] {
-        style.bg == .default ? [] : Array(repeating: TermCell(text: " ", style: TermStyle(bg: style.bg)), count: cols)
+        guard style.bg != .default else { return [] }
+        var row: [TermCell] = []
+        row.reserveCapacity(cols)
+        let fill = TermCell(text: " ", style: TermStyle(bg: style.bg))
+        for _ in 0..<cols { row.append(fill) }
+        return row
     }
 
     private func scrollUp(top: Int, bottom: Int) {
@@ -898,9 +906,11 @@ final class TerminalScreen {
         let li = index(ofScreenRow: cursorRow)
         let end = min(cols, cursorCol + n)
         if lines[li].count < end {
-            lines[li].append(contentsOf: Array(repeating: TermCell.blank, count: end - lines[li].count))
+            lines[li].reserveCapacity(end)
+            while lines[li].count < end { lines[li].append(.blank) }
         }
-        for c in cursorCol..<end { lines[li][c] = eraseCell }
+        let cell = eraseCell
+        for c in cursorCol..<end { lines[li][c] = cell }
         wrapPending = false
     }
 

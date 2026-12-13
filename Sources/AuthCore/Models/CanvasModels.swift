@@ -6,8 +6,15 @@ import SwiftUI
 enum AgentProvider: String, Codable, CaseIterable, Identifiable, Sendable {
     case antigravity
     case claude
+    case codex
     var id: String { rawValue }
-    var displayName: String { self == .antigravity ? "Antigravity" : "Claude" }
+    var displayName: String {
+        switch self {
+        case .antigravity: return "Antigravity"
+        case .claude: return "Claude"
+        case .codex: return "Codex"
+        }
+    }
     var opposite: AgentProvider { self == .antigravity ? .claude : .antigravity }
 }
 
@@ -280,6 +287,8 @@ struct BlockRevision: Codable, Identifiable, Equatable, Sendable {
     var tokenUsed: Int?
     var tokenLimit: Int?
     var createdAt: Date = Date()
+    var codexThreadId: String?
+    var codexTurnId: String?
 }
 
 enum FailureKind: String, Codable, Equatable, Sendable {
@@ -410,6 +419,10 @@ struct BlockNode: Codable, Identifiable, Equatable, Sendable {
     var errorMessage: String?
 
     var acpSessionId: String?
+    var codexTurnId: String?
+    var reviewRun: ReviewRun?
+    var reviewSourceId: UUID?
+    var isImportedCodexHistory: Bool?
     var ownsSessionTip: Bool = false
     var sessionCwd: String?
     var tokenUsed: Int?
@@ -428,6 +441,10 @@ struct BlockNode: Codable, Identifiable, Equatable, Sendable {
     var failureKind: FailureKind? = nil
     var failureResetAt: Date? = nil
     var servedModelId: String? = nil
+    var autoIntent: AutoRouting.Intent? = nil
+    var branchRouting: BranchRouting? = nil
+    var autoSwitchedFrom: AgentProvider? = nil
+    var failureLimitFamily: String? = nil
     var checkpointBeforeRef: String? = nil
     var checkpointAfterRef: String? = nil
     var worktreePath: String? = nil
@@ -453,9 +470,10 @@ struct BlockNode: Codable, Identifiable, Equatable, Sendable {
     private enum CodingKeys: String, CodingKey {
         case id, parentId, position, isManuallyPositioned, customWidth, customHeight, cardColor, agent, modelId, modelName, effortLevel
         case promptText, thinkingText, responseMarkdown, toolCalls, status, errorMessage
-        case acpSessionId, ownsSessionTip, sessionCwd, tokenUsed, tokenLimit
+        case acpSessionId, codexTurnId, reviewRun, reviewSourceId, isImportedCodexHistory, ownsSessionTip, sessionCwd, tokenUsed, tokenLimit
         case focusedBlockIds, mergeSourceIds, mergeACPPrompt, revisions, activeRevisionIndex
         case failureKind, failureResetAt, servedModelId, checkpointBeforeRef, checkpointAfterRef, worktreePath, worktreeBranch, variantGroupId
+        case autoIntent, branchRouting, autoSwitchedFrom, failureLimitFamily
         case createdAt, updatedAt
     }
 
@@ -480,6 +498,10 @@ struct BlockNode: Codable, Identifiable, Equatable, Sendable {
         status = try c.decodeIfPresent(BlockStatus.self, forKey: .status) ?? .idle
         errorMessage = try c.decodeIfPresent(String.self, forKey: .errorMessage)
         acpSessionId = try c.decodeIfPresent(String.self, forKey: .acpSessionId)
+        codexTurnId = try c.decodeIfPresent(String.self, forKey: .codexTurnId)
+        reviewRun = try c.decodeIfPresent(ReviewRun.self, forKey: .reviewRun)
+        reviewSourceId = try c.decodeIfPresent(UUID.self, forKey: .reviewSourceId)
+        isImportedCodexHistory = try c.decodeIfPresent(Bool.self, forKey: .isImportedCodexHistory)
         ownsSessionTip = try c.decodeIfPresent(Bool.self, forKey: .ownsSessionTip) ?? false
         sessionCwd = try c.decodeIfPresent(String.self, forKey: .sessionCwd)
         tokenUsed = try c.decodeIfPresent(Int.self, forKey: .tokenUsed)
@@ -497,6 +519,10 @@ struct BlockNode: Codable, Identifiable, Equatable, Sendable {
         worktreePath = try? c.decodeIfPresent(String.self, forKey: .worktreePath)
         worktreeBranch = try? c.decodeIfPresent(String.self, forKey: .worktreeBranch)
         variantGroupId = try? c.decodeIfPresent(UUID.self, forKey: .variantGroupId)
+        autoIntent = try? c.decodeIfPresent(AutoRouting.Intent.self, forKey: .autoIntent)
+        branchRouting = try? c.decodeIfPresent(BranchRouting.self, forKey: .branchRouting)
+        autoSwitchedFrom = try? c.decodeIfPresent(AgentProvider.self, forKey: .autoSwitchedFrom)
+        failureLimitFamily = try? c.decodeIfPresent(String.self, forKey: .failureLimitFamily)
         createdAt = try c.decodeIfPresent(Date.self, forKey: .createdAt) ?? Date()
         updatedAt = try c.decodeIfPresent(Date.self, forKey: .updatedAt) ?? Date()
     }
@@ -521,7 +547,9 @@ struct BlockNode: Codable, Identifiable, Equatable, Sendable {
             errorMessage: errorMessage,
             tokenUsed: tokenUsed,
             tokenLimit: tokenLimit,
-            createdAt: updatedAt
+            createdAt: updatedAt,
+            codexThreadId: agent == .codex ? acpSessionId : nil,
+            codexTurnId: codexTurnId
         )
     }
 
@@ -547,6 +575,9 @@ struct CanvasDocument: Codable, Identifiable, Equatable, Sendable {
     var id: UUID = UUID()
     var title: String = "Untitled Canvas"
     var workspacePath: String? = nil
+    var extras: CanvasExtras?
+    var codexSourceThreadId: String?
+    var codexWorkspaceWrite: Bool?
     var permissionPolicy: PermissionPolicy = .default
     var defaultAgent: AgentProvider = .antigravity
     var viewport: ViewportState = ViewportState()
@@ -571,7 +602,7 @@ struct CanvasDocument: Codable, Identifiable, Equatable, Sendable {
     }
 
     private enum CodingKeys: String, CodingKey {
-        case id, title, workspacePath, permissionPolicy, defaultAgent, viewport, blocks, connectors
+        case id, title, workspacePath, extras, codexSourceThreadId, codexWorkspaceWrite, permissionPolicy, defaultAgent, viewport, blocks, connectors
         case isPinned, isArchived, contextScope, dataItems, sessionSnapshots, enabledKnowledgeIds, createdAt, updatedAt
     }
 
@@ -580,6 +611,9 @@ struct CanvasDocument: Codable, Identifiable, Equatable, Sendable {
         id = try c.decodeIfPresent(UUID.self, forKey: .id) ?? UUID()
         title = try c.decodeIfPresent(String.self, forKey: .title) ?? "Untitled Canvas"
         workspacePath = try c.decodeIfPresent(String.self, forKey: .workspacePath)
+        extras = try c.decodeIfPresent(CanvasExtras.self, forKey: .extras)
+        codexSourceThreadId = try c.decodeIfPresent(String.self, forKey: .codexSourceThreadId)
+        codexWorkspaceWrite = try c.decodeIfPresent(Bool.self, forKey: .codexWorkspaceWrite)
         permissionPolicy = try c.decodeIfPresent(PermissionPolicy.self, forKey: .permissionPolicy) ?? .ask
         defaultAgent = try c.decodeIfPresent(AgentProvider.self, forKey: .defaultAgent) ?? .antigravity
         viewport = try c.decodeIfPresent(ViewportState.self, forKey: .viewport) ?? ViewportState()
@@ -717,6 +751,8 @@ struct Preferences: Codable, Equatable, Sendable {
     var useSystemFont: Bool = false
     var defaultModels: [String: String] = [:]   // provider rawValue → config value
     var defaultEfforts: [String: String] = [:]  // provider rawValue → config value
+    var comparison: AgentComparison?
+    var autoQuotaReset: [String: Date]?
     var binaryOverrides: [String: String] = [:] // provider rawValue → absolute path
     var sendWithCommandReturn: Bool = false     // false: Return sends, ⇧Return newline
     var sidebarVisible: Bool = true
@@ -758,9 +794,9 @@ struct Preferences: Codable, Equatable, Sendable {
     init() {}
 
     private enum CodingKeys: String, CodingKey {
-        case appearance, defaultAgent, defaultPermissionPolicy, useSystemFont, defaultModels, defaultEfforts, binaryOverrides
+        case appearance, defaultAgent, defaultPermissionPolicy, useSystemFont, defaultModels, defaultEfforts, binaryOverrides, comparison
         case sendWithCommandReturn, sidebarVisible, rightPaneVisible, rightPaneWidth, rightPaneLastTool, chatDockMode
-        case idleAgentSleepMinutes, streamStallTimeoutSeconds, showPerformanceHUD
+        case idleAgentSleepMinutes, streamStallTimeoutSeconds, showPerformanceHUD, autoQuotaReset
         case notificationsEnabled, notificationSoundEnabled, keepAwakeWhileStreaming, isolateAskBothWorktrees, quickCommands
         case terminalVisible, terminalWidth, lastCanvasId
     }
@@ -773,6 +809,8 @@ struct Preferences: Codable, Equatable, Sendable {
         useSystemFont = (try? c.decodeIfPresent(Bool.self, forKey: .useSystemFont)).flatMap { $0 } ?? false
         defaultModels = try c.decodeIfPresent([String: String].self, forKey: .defaultModels) ?? [:]
         defaultEfforts = try c.decodeIfPresent([String: String].self, forKey: .defaultEfforts) ?? [:]
+        comparison = try c.decodeIfPresent(AgentComparison.self, forKey: .comparison)
+        autoQuotaReset = try? c.decodeIfPresent([String: Date].self, forKey: .autoQuotaReset)
         binaryOverrides = try c.decodeIfPresent([String: String].self, forKey: .binaryOverrides) ?? [:]
         sendWithCommandReturn = try c.decodeIfPresent(Bool.self, forKey: .sendWithCommandReturn) ?? false
         sidebarVisible = try c.decodeIfPresent(Bool.self, forKey: .sidebarVisible) ?? true
@@ -807,6 +845,8 @@ struct Preferences: Codable, Equatable, Sendable {
         try c.encode(defaultModels, forKey: .defaultModels)
         try c.encode(defaultEfforts, forKey: .defaultEfforts)
         try c.encode(binaryOverrides, forKey: .binaryOverrides)
+        try c.encodeIfPresent(comparison, forKey: .comparison)
+        try c.encodeIfPresent(autoQuotaReset, forKey: .autoQuotaReset)
         try c.encode(sendWithCommandReturn, forKey: .sendWithCommandReturn)
         try c.encode(sidebarVisible, forKey: .sidebarVisible)
         try c.encode(rightPaneVisible, forKey: .rightPaneVisible)

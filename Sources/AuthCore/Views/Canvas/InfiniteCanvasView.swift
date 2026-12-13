@@ -5,28 +5,23 @@ import SwiftUI
 struct InfiniteCanvasView: View {
     @EnvironmentObject var controller: WorkspaceController
     @EnvironmentObject var session: WindowSession
-    @ObservedObject var camera: CanvasCamera
+    let camera: CanvasCamera
     let doc: CanvasDocument
     let interactive: Bool
+    var isBackgroundedByPage: Bool = false
 
     @State private var panOrigin: ViewportState?
     @State private var marqueeStartScreen: CGPoint?
     @State private var marqueeCurrentScreen: CGPoint?
     @State private var marqueeInitialSelection: Set<UUID> = []
-    @State private var zoomGestureEnteredPage = false
     @State private var spacePanning = false
 
     var body: some View {
         GeometryReader { geo in
-            let v = camera.viewport
             let lineage = session.lineageIds(of: session.selectedBlockId)
-            let visible = visibleBlocks(in: geo.size, viewport: v)
             let childCounts = Self.computeChildCounts(for: doc.blocks)
 
             ZStack(alignment: .topLeading) {
-                DotGridLayer(viewport: v)
-                    .allowsHitTesting(false)
-
                 CanvasBackgroundInteractView(
                     isEnabled: interactive,
                     spaceHeld: spacePanning,
@@ -64,113 +59,17 @@ struct InfiniteCanvasView: View {
                     }
                 )
 
-                EdgeLayer(blocks: doc.blocks, viewport: v, highlighted: lineage, heights: camera.cardHeights)
-                    .allowsHitTesting(false)
-
-                ConnectorLayer(blocks: doc.blocks,
-                               connectors: doc.connectors,
-                               draft: session.draftConnector,
-                               viewport: v,
-                               selectedId: session.selectedConnectorId,
-                               heights: camera.cardHeights)
-
-                // Single world-transform container: cards render at 1.0× world coordinates and never
-                // re-evaluate during 120Hz ProMotion pan/zoom gestures.
-                ZStack(alignment: .topLeading) {
-                    ForEach(visible) { block in
-                        BlockCardView(
-                            block: block,
-                            isSelected: session.selectedBlockIds.contains(block.id),
-                            isOnActivePath: lineage.contains(block.id),
-                            childCount: childCounts[block.id] ?? 0,
-                            workspace: doc.workspacePath,
-                            isOccluded: controller.isAppOccluded,
-                            isConnectTarget: session.draftConnector?.hoveredTargetBlockId == block.id,
-                            interactionScale: { camera.viewport.scale },
-                            currentHeights: { camera.cardHeights },
-                            onHeightMeasured: { id, h in camera.updateCardHeight(id, h) },
-                            onInteractChange: { camera.interactingBlockId = $0 },
-                            onHoverChange: { id, inside in
-                                if inside { camera.hoveredBlockId = id }
-                                else if camera.hoveredBlockId == id { camera.hoveredBlockId = nil }
-                            }
-                        )
-                        .equatable()
-                        .offset(x: block.position.x, y: block.position.y)
-                    }
-
-                    if let draft = session.inlineDraft {
-                        InlineCanvasComposer(draft: draft)
-                            .offset(x: draft.worldPosition.x, y: draft.worldPosition.y)
-                    }
-                }
-                .coordinateSpace(name: "canvas-world")
-                .frame(width: 0, height: 0, alignment: .topLeading)
-                .scaleEffect(v.scale, anchor: .topLeading)
-                .offset(x: v.offsetX, y: v.offsetY)
-
-                if let s = marqueeStartScreen, let c = marqueeCurrentScreen {
-                    MarqueeSelectionOverlay(start: s, current: c)
-                        .allowsHitTesting(false)
-                }
-
-                if session.selectedBlockIds.count >= 2, camera.interactingBlockId == nil, session.pageBlockId == nil {
-                    let selectedBlocks = doc.blocks.filter { session.selectedBlockIds.contains($0.id) }
-                    if let worldBounds = TreeLayoutEngine.boundingRect(selectedBlocks, heights: camera.cardHeights) {
-                        let o = TreeLayoutEngine.worldToScreen(CGPoint(x: worldBounds.minX, y: worldBounds.minY), v)
-                        let sr = CGRect(x: o.x, y: o.y, width: worldBounds.width * v.scale, height: worldBounds.height * v.scale)
-                        MultiSelectFloatingToolbar(selectedIds: session.selectedBlockIds)
-                            .position(x: clamp(sr.midX, 240, max(240, geo.size.width - 240)),
-                                      y: clamp(sr.minY - 26, 26, max(26, geo.size.height - 80)))
-                            .transition(.opacity)
-                    }
-                } else if session.selectedBlockIds.count == 1, let sel = session.selectedBlockId,
-                          camera.interactingBlockId == nil, session.pageBlockId == nil,
-                          let block = doc.block(sel) {
-                    let r = TreeLayoutEngine.screenRect(block, v, heights: camera.cardHeights)
-                    if r.maxY > 0, r.minY < geo.size.height + 40, r.maxX > 0, r.minX < geo.size.width {
-                        CardFloatingToolbar(block: block, hasChildren: (childCounts[sel] ?? 0) > 0)
-                            .position(x: clamp(r.midX, 180, max(180, geo.size.width - 180)), y: max(22, r.minY - 10 - 16))
-                            .transition(.opacity)
-                    }
-                } else if let connId = session.selectedConnectorId,
-                          session.pageBlockId == nil,
-                          let conn = doc.connectors.first(where: { $0.id == connId }),
-                          let curve = ConnectorGeometry.curve(for: conn,
-                                                              byId: Dictionary(doc.blocks.map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a }),
-                                                              heights: camera.cardHeights) {
-                    let mid = TreeLayoutEngine.worldToScreen(curve.midpoint, v)
-                    ConnectorFloatingToolbar(connector: conn)
-                        .position(x: clamp(mid.x, 180, max(180, geo.size.width - 180)),
-                                  y: clamp(mid.y - 26, 26, max(26, geo.size.height - 80)))
-                        .transition(.opacity)
-                }
-
-                if session.connectingFromBlockId != nil {
-                    HStack(spacing: 8) {
-                        Image(systemName: "arrow.up.right").font(.system(size: 11, weight: .semibold)).foregroundStyle(Theme.accent)
-                        Text("Click another card to draw a visual arrow · Esc to cancel")
-                            .font(.system(size: 12, weight: .medium))
-                            .foregroundStyle(Theme.textPrimary)
-                        Button { session.cancelConnectModes() } label: {
-                            Image(systemName: "xmark.circle.fill").foregroundStyle(Theme.textTertiary)
-                        }
-                        .buttonStyle(.plain)
-                    }
-                    .padding(.horizontal, 12).padding(.vertical, 7)
-                    .background(Capsule().fill(.regularMaterial))
-                    .overlay(Capsule().strokeBorder(Theme.accent.opacity(0.5)))
-                    .padding(.top, 14)
-                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
-                }
-
-                if session.zoomPillVisible {
-                    ZoomPill(scale: v.scale) { session.resetZoom() }
-                        .padding(.leading, 16)
-                        .padding(.bottom, 20)
-                        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottomLeading)
-                        .transition(.opacity)
-                }
+                CanvasWorldStage(
+                    camera: camera,
+                    doc: doc,
+                    viewSize: geo.size,
+                    lineage: lineage,
+                    childCounts: childCounts,
+                    spacePanning: spacePanning,
+                    isBackgroundedByPage: isBackgroundedByPage,
+                    marqueeStartScreen: marqueeStartScreen,
+                    marqueeCurrentScreen: marqueeCurrentScreen
+                )
 
                 if doc.blocks.isEmpty {
                     EmptyCanvasComposer()
@@ -189,7 +88,6 @@ struct InfiniteCanvasView: View {
                                   onZoom: { zoom(by: $0, at: $1, phase: $2) },
                                   onSpaceChanged: { spacePanning = $0 })
             )
-            .animation(.easeOut(duration: 0.18), value: session.zoomPillVisible)
             .dropDestination(for: URL.self) { urls, _ in
                 let files = urls.filter(\.isFileURL)
                 guard !files.isEmpty else { return false }
@@ -214,13 +112,6 @@ struct InfiniteCanvasView: View {
             v.offsetY += (size.height - old.height) / 2
             camera.viewport = v
         }
-    }
-
-    private func visibleBlocks(in size: CGSize, viewport v: ViewportState) -> [BlockNode] {
-        var pinned: [UUID?] = session.selectedBlockIds.map { Optional($0) }
-        pinned.append(camera.interactingBlockId)
-        pinned.append(session.pageBlockId)
-        return InfiniteCanvasView.visibleBlocks(doc.blocks, size: size, viewport: v, heights: camera.cardHeights, pinned: pinned)
     }
 
     /// Culling with a generous world-space margin. Selected, active (streaming) and dragged/resized cards are never culled.
@@ -297,51 +188,188 @@ struct InfiniteCanvasView: View {
 
     private func zoom(by magnification: CGFloat, at anchor: CGPoint, phase: NSEvent.Phase) {
         guard interactive else { return }
-        if phase.contains(.began) {
-            zoomGestureEnteredPage = false
-            camera.beginActiveZoom()
-        } else if phase.contains(.ended) || phase.contains(.cancelled) {
-            zoomGestureEnteredPage = false
+        if phase.contains(.ended) || phase.contains(.cancelled) {
             camera.endActiveZoomSoon()
             return
-        } else {
-            camera.beginActiveZoom()
         }
-        guard !zoomGestureEnteredPage else { return }
+        camera.beginActiveZoom()
         let v = camera.viewport
         let target = v.scale * (1 + Double(magnification))
-        // Pinch-in past 2.40× over (or with) a card dives into its Page.
-        if target > 2.40, magnification > 0 {
-            let world = TreeLayoutEngine.screenToWorld(anchor, v)
-            let hovered = doc.blocks.last { TreeLayoutEngine.rect($0, heights: camera.cardHeights).contains(world) }?.id
-            if let id = hovered ?? session.selectedBlockId {
-                zoomGestureEnteredPage = true
-                camera.endActiveZoomSoon()
-                camera.viewport = TreeLayoutEngine.zoom(v, to: target, anchor: anchor)
-                session.enterPage(id)
-                return
-            }
-        }
         camera.viewport = TreeLayoutEngine.zoom(v, to: target, anchor: anchor)
         session.scheduleViewportSave()
         session.pingZoomPill()
     }
+}
 
-    /// Mouse users can drag the empty background to pan.
-    private var backgroundPan: some Gesture {
-        DragGesture(minimumDistance: 3)
-            .onChanged { value in
-                if panOrigin == nil { panOrigin = camera.viewport }
-                guard var v = panOrigin else { return }
-                v.offsetX += value.translation.width
-                v.offsetY += value.translation.height
-                camera.viewport = v
+// MARK: - Isolated 120Hz Viewport Stage (leaves composers & background chrome static during zoom/pan)
+
+private struct CanvasWorldStage: View {
+    @EnvironmentObject var controller: WorkspaceController
+    @EnvironmentObject var session: WindowSession
+    @ObservedObject var camera: CanvasCamera
+    let doc: CanvasDocument
+    let viewSize: CGSize
+    let lineage: Set<UUID>
+    let childCounts: [UUID: Int]
+    let spacePanning: Bool
+    let isBackgroundedByPage: Bool
+    let marqueeStartScreen: CGPoint?
+    let marqueeCurrentScreen: CGPoint?
+
+    var body: some View {
+        let v = camera.viewport
+        let pinned: [UUID?] = session.selectedBlockIds.map { Optional($0) }
+            + [camera.interactingBlockId, session.pageBlockId]
+        let visible = InfiniteCanvasView.visibleBlocks(doc.blocks, size: viewSize, viewport: v,
+                                                       heights: camera.cardHeights, pinned: pinned)
+        let lowDetail = v.scale < 0.35
+
+        ZStack(alignment: .topLeading) {
+            DotGridLayer(viewport: v)
+                .allowsHitTesting(false)
+
+            EdgeLayer(blocks: doc.blocks, viewport: v, highlighted: lineage, heights: camera.cardHeights)
+                .allowsHitTesting(false)
+
+            ConnectorLayer(blocks: doc.blocks,
+                           connectors: doc.connectors,
+                           draft: session.draftConnector,
+                           viewport: v,
+                           selectedId: session.selectedConnectorId,
+                           heights: camera.cardHeights)
+
+            // Single world-transform container: cards render at 1.0× world coordinates and never
+            // re-evaluate during 120Hz ProMotion pan/zoom gestures.
+            ZStack(alignment: .topLeading) {
+                if let frames = doc.extras?.frames, !frames.isEmpty {
+                    CanvasFrameOverlays(frames: frames, blocks: doc.blocks, heights: camera.cardHeights)
+                        .equatable()
+                }
+                ForEach(visible) { block in
+                    BlockCardView(
+                        controller: controller,
+                        session: session,
+                        block: block,
+                        isSelected: session.selectedBlockIds.contains(block.id),
+                        isOnActivePath: lineage.contains(block.id),
+                        childCount: childCounts[block.id] ?? 0,
+                        workspace: doc.workspacePath,
+                        isOccluded: controller.isAppOccluded,
+                        isConnectTarget: session.draftConnector?.hoveredTargetBlockId == block.id,
+                        isLowDetail: lowDetail,
+                        isHiddenByPage: isBackgroundedByPage,
+                        interactionScale: { camera.viewport.scale },
+                        currentHeights: { camera.cardHeights },
+                        onHeightMeasured: { id, h in camera.updateCardHeight(id, h) },
+                        onInteractChange: { camera.interactingBlockId = $0 },
+                        onHoverChange: { id, inside in
+                            if inside { camera.hoveredBlockId = id }
+                            else if camera.hoveredBlockId == id { camera.hoveredBlockId = nil }
+                        }
+                    )
+                    .equatable()
+                    .offset(x: block.position.x, y: block.position.y)
+                }
+
+                if let draft = session.inlineDraft {
+                    InlineCanvasComposer(draft: draft)
+                        .offset(x: draft.worldPosition.x, y: draft.worldPosition.y)
+                }
             }
-            .onEnded { _ in
-                panOrigin = nil
-                session.scheduleViewportSave()
+            .coordinateSpace(name: "canvas-world")
+            .frame(width: 0, height: 0, alignment: .topLeading)
+            .scaleEffect(v.scale, anchor: .topLeading)
+            .offset(x: v.offsetX, y: v.offsetY)
+
+            if let s = marqueeStartScreen, let c = marqueeCurrentScreen {
+                MarqueeSelectionOverlay(start: s, current: c)
+                    .allowsHitTesting(false)
             }
+
+            if !camera.isActivelyZooming {
+                if session.selectedBlockIds.count >= 2, camera.interactingBlockId == nil, session.pageBlockId == nil {
+                    let selectedBlocks = doc.blocks.filter { session.selectedBlockIds.contains($0.id) }
+                    if let worldBounds = TreeLayoutEngine.boundingRect(selectedBlocks, heights: camera.cardHeights) {
+                        let o = TreeLayoutEngine.worldToScreen(CGPoint(x: worldBounds.minX, y: worldBounds.minY), v)
+                        let sr = CGRect(x: o.x, y: o.y, width: worldBounds.width * v.scale, height: worldBounds.height * v.scale)
+                        MultiSelectFloatingToolbar(selectedIds: session.selectedBlockIds)
+                            .position(x: clamp(sr.midX, 240, max(240, viewSize.width - 240)),
+                                      y: clamp(sr.minY - 26, 26, max(26, viewSize.height - 80)))
+                            .transition(.opacity)
+                    }
+                } else if session.selectedBlockIds.count == 1, let sel = session.selectedBlockId,
+                          camera.interactingBlockId == nil, session.pageBlockId == nil,
+                          let block = doc.block(sel) {
+                    let r = TreeLayoutEngine.screenRect(block, v, heights: camera.cardHeights)
+                    if r.maxY > 0, r.minY < viewSize.height + 40, r.maxX > 0, r.minX < viewSize.width {
+                        CardFloatingToolbar(controller: controller, session: session, block: block, hasChildren: (childCounts[sel] ?? 0) > 0)
+                            .equatable()
+                            .position(x: clamp(r.midX, 180, max(180, viewSize.width - 180)), y: max(22, r.minY - 10 - 16))
+                            .transition(.opacity)
+                    }
+                } else if let connId = session.selectedConnectorId,
+                          session.pageBlockId == nil,
+                          let conn = doc.connectors.first(where: { $0.id == connId }),
+                          let curve = ConnectorGeometry.curve(for: conn,
+                                                              byId: Dictionary(doc.blocks.map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a }),
+                                                              heights: camera.cardHeights) {
+                    let mid = TreeLayoutEngine.worldToScreen(curve.midpoint, v)
+                    ConnectorFloatingToolbar(connector: conn)
+                        .position(x: clamp(mid.x, 180, max(180, viewSize.width - 180)),
+                                  y: clamp(mid.y - 26, 26, max(26, viewSize.height - 80)))
+                        .transition(.opacity)
+                }
+            }
+
+            if session.connectingFromBlockId != nil {
+                HStack(spacing: 8) {
+                    Image(systemName: "arrow.up.right").font(.system(size: 11, weight: .semibold)).foregroundStyle(Theme.accent)
+                    Text("Click another card to draw a visual arrow · Esc to cancel")
+                        .font(.system(size: 12, weight: .medium))
+                        .foregroundStyle(Theme.textPrimary)
+                    Button { session.cancelConnectModes() } label: {
+                        Image(systemName: "xmark.circle.fill").foregroundStyle(Theme.textTertiary)
+                    }
+                    .buttonStyle(.plain)
+                }
+                .padding(.horizontal, 12).padding(.vertical, 7)
+                .background(Capsule().fill(Theme.popoverBackground.opacity(0.94)))
+                .overlay(Capsule().strokeBorder(Theme.accent.opacity(0.5)))
+                .padding(.top, 14)
+                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+            }
+
+            ZoomPillOverlay(zoomHUD: session.zoomHUD, scale: v.scale) {
+                session.resetZoom()
+            }
+        }
+        .allowsHitTesting(!spacePanning)
     }
+}
+
+private struct ZoomPillOverlay: View {
+    @ObservedObject var zoomHUD: ZoomHUDState
+    let scale: Double
+    let onReset: () -> Void
+
+    var body: some View {
+        Group {
+            if zoomHUD.visible {
+                ZoomPill(scale: scale, onReset: onReset)
+                    .padding(.leading, 16)
+                    .padding(.bottom, 20)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottomLeading)
+                    .transition(.opacity)
+            }
+        }
+        .animation(.easeOut(duration: 0.18), value: zoomHUD.visible)
+    }
+}
+
+struct ObservedComposerDraft<Content: View>: View {
+    @ObservedObject var draft: ComposerDraftStore
+    @ViewBuilder let content: (Binding<String>) -> Content
+    var body: some View { content($draft.text) }
 }
 
 // MARK: - Persistent bottom chat bar (Canvas Mode)
@@ -415,37 +443,40 @@ struct CanvasBottomComposer: View {
                     }
                 }
                 .padding(.horizontal, 10).padding(.vertical, 4)
-                .background(Capsule().fill(.regularMaterial))
+                .background(Capsule().fill(Theme.popoverBackground.opacity(0.94)))
                 .overlay(Capsule().strokeBorder(Theme.cardBorder))
             }
 
-            PromptComposerView(
-                placeholder: selected == nil ? "Ask anything…" : (selectedChildren > 0 ? "Branch a new follow-up from selected card…" : "Ask a follow-up from selected card…"),
-                isStreaming: isStreaming,
-                actionTitle: actionTitle,
-                actionIcon: actionIcon,
-                initialAgent: selected?.agent ?? session.composerAgent,
-                compact: true,
-                autofocus: false,
-                syncWithCanvasAgent: true,
-                respondsToFocusShortcut: !session.isPageMode,
-                externalText: $session.composerDraftText,
-                dockToggleTitle: session.isEmbedded ? nil : "Side Chat",
-                dockToggleIcon: session.isEmbedded ? nil : "sidebar.right",
-                dockToggleHelp: "Open chat in right sidebar (⌘L)",
-                onToggleDock: session.isEmbedded ? nil : { session.setChatDockMode(.rightSidebar) },
-                onSubmitBoth: { text in
-                    _ = session.submitDualPrompt(text, parentId: selected?.id)
-                },
-                onSubmit: { text, agent, model, effort in
-                    if let id = session.submitPrompt(text, parentId: selected?.id, agent: agent, model: model, effort: effort) {
-                        session.centerOn(id, animated: true)
+            ObservedComposerDraft(draft: session.composerDraft) { textBinding in
+                PromptComposerView(
+                    placeholder: selected == nil ? "Ask anything…" : (selectedChildren > 0 ? "Branch a new follow-up from selected card…" : "Ask a follow-up from selected card…"),
+                    isStreaming: isStreaming,
+                    actionTitle: actionTitle,
+                    actionIcon: actionIcon,
+                    initialAgent: selected?.agent ?? session.composerAgent,
+                    compact: true,
+                    autofocus: false,
+                    routingParentId: selected?.id,
+                    respondsToFocusShortcut: !session.isPageMode,
+                    externalText: textBinding,
+                    dockToggleTitle: session.isEmbedded ? nil : "Side Chat",
+                    dockToggleIcon: session.isEmbedded ? nil : "sidebar.right",
+                    dockToggleHelp: "Open chat in right sidebar (⌘L)",
+                    onToggleDock: session.isEmbedded ? nil : { session.setChatDockMode(.rightSidebar) },
+                    onSubmitBoth: { text in
+                        _ = session.submitDualPrompt(text, parentId: selected?.id)
+                    },
+                    onSubmit: { text, choice, raw in
+                        if let id = session.submitPrompt(text, parentId: selected?.id, agent: choice?.provider ?? session.composerAgent, model: choice?.model, effort: choice?.effort,
+                                               useAuto: choice == nil, routingText: raw) {
+                            session.centerOn(id, animated: true)
+                        }
+                    },
+                    onStop: {
+                        if let selected { session.stopBlock(selected.id) }
                     }
-                },
-                onStop: {
-                    if let selected { session.stopBlock(selected.id) }
-                }
-            )
+                )
+            }
         }
         .frame(maxWidth: 680)
         .padding(.horizontal, 24)
@@ -454,34 +485,169 @@ struct CanvasBottomComposer: View {
     }
 }
 
-// MARK: - Bézier edges
+// MARK: - GPU-Transformed Bézier edges (`CAShapeLayer` in world space — zero path rebuild on 120Hz pan/zoom)
 
-struct EdgeLayer: View {
+struct EdgeLayer: NSViewRepresentable {
     let blocks: [BlockNode]
     let viewport: ViewportState
     let highlighted: Set<UUID>
     let heights: [UUID: CGFloat]
 
-    var body: some View {
-        Canvas { ctx, _ in
+    func makeNSView(context: Context) -> EdgeNSView { EdgeNSView() }
+
+    func updateNSView(_ nsView: EdgeNSView, context: Context) {
+        nsView.update(blocks: blocks, viewport: viewport, highlighted: highlighted, heights: heights)
+    }
+
+    final class EdgeNSView: NSView {
+        private struct EdgeSpec: Equatable {
+            let id: UUID
+            let fromPos: CanvasPoint
+            let toPos: CanvasPoint
+            let fromWidth: Double?
+            let fromCustomHeight: Double?
+            let toWidth: Double?
+            let toCustomHeight: Double?
+            let measuredFromH: CGFloat?
+            let measuredToH: CGFloat?
+            let isActive: Bool
+        }
+
+        private let worldLayer = CALayer()
+        private let mutedLayer = CAShapeLayer()
+        private let activeLayer = CAShapeLayer()
+        private var lastSpecs: [EdgeSpec] = []
+        private var lastFingerprint: Int = 0
+        private var lastBlockCount: Int = -1
+        private var cachedIsDark: Bool?
+
+        override var isOpaque: Bool { false }
+        override var isFlipped: Bool { true }
+        override func hitTest(_ point: NSPoint) -> NSView? { nil }
+
+        override init(frame frameRect: NSRect) {
+            super.init(frame: frameRect)
+            setup()
+        }
+
+        required init?(coder: NSCoder) {
+            super.init(coder: coder)
+            setup()
+        }
+
+        private func setup() {
+            wantsLayer = true
+            layer = CALayer()
+            layer?.masksToBounds = false
+            layer?.setValue(true, forKey: "authSkipScaleBoost")
+
+            worldLayer.anchorPoint = .zero
+            worldLayer.position = .zero
+
+            mutedLayer.fillColor = nil
+            mutedLayer.lineCap = .round
+            activeLayer.fillColor = nil
+            activeLayer.lineCap = .round
+
+            worldLayer.addSublayer(mutedLayer)
+            worldLayer.addSublayer(activeLayer)
+            layer?.addSublayer(worldLayer)
+        }
+
+        override func viewDidChangeEffectiveAppearance() {
+            super.viewDidChangeEffectiveAppearance()
+            cachedIsDark = nil
+            applyColorsIfNeeded()
+        }
+
+        func update(blocks: [BlockNode], viewport: ViewportState, highlighted: Set<UUID>, heights: [UUID: CGFloat]) {
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            defer { CATransaction.commit() }
+
+            applyColorsIfNeeded()
+
+            let s = max(viewport.scale.isFinite ? viewport.scale : 1.0, 0.05)
+            worldLayer.transform = CATransform3DScale(
+                CATransform3DMakeTranslation(viewport.offsetX, viewport.offsetY, 0),
+                s, s, 1
+            )
+
+            let screenW = max(1.0, 1.6 * s)
+            mutedLayer.lineWidth = screenW / s
+            activeLayer.lineWidth = (screenW * 1.4) / s
+
+            let backing = window?.backingScaleFactor ?? 2.0
+            let shapeScale = backing * min(2.0, max(1.0, ceil(s * 2.0) / 2.0))
+            if abs(mutedLayer.contentsScale - shapeScale) > 0.2 {
+                mutedLayer.contentsScale = shapeScale
+                activeLayer.contentsScale = shapeScale
+            }
+
+            var hasher = Hasher()
+            hasher.combine(blocks.count)
+            for b in blocks {
+                hasher.combine(b.id)
+                hasher.combine(b.parentId)
+                hasher.combine(b.position.x.bitPattern)
+                hasher.combine(b.position.y.bitPattern)
+                hasher.combine(b.customWidth?.bitPattern ?? 0)
+                hasher.combine(b.customHeight?.bitPattern ?? 0)
+                hasher.combine(heights[b.id]?.bitPattern ?? 0)
+            }
+            hasher.combine(highlighted)
+            let fp = hasher.finalize()
+            guard fp != lastFingerprint || blocks.count != lastBlockCount else { return }
+            lastFingerprint = fp
+            lastBlockCount = blocks.count
+
             let byId = Dictionary(blocks.map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
-            var muted = Path()
-            var active = Path()
+            var specs: [EdgeSpec] = []
+            specs.reserveCapacity(blocks.count)
             for child in blocks {
                 guard let pid = child.parentId, let parent = byId[pid] else { continue }
-                let pr = TreeLayoutEngine.screenRect(parent, viewport, heights: heights)
-                let cr = TreeLayoutEngine.screenRect(child, viewport, heights: heights)
-                let start = CGPoint(x: pr.maxX, y: pr.minY + min(pr.height / 2, 88 * viewport.scale))
-                let end = CGPoint(x: cr.minX, y: cr.minY + min(cr.height / 2, 88 * viewport.scale))
-                let dx = max(40 * viewport.scale, abs(end.x - start.x) * 0.5)
-                var p = Path()
-                p.move(to: start)
-                p.addCurve(to: end, control1: CGPoint(x: start.x + dx, y: start.y), control2: CGPoint(x: end.x - dx, y: end.y))
-                if highlighted.contains(child.id) && highlighted.contains(pid) { active.addPath(p) } else { muted.addPath(p) }
+                specs.append(EdgeSpec(
+                    id: child.id,
+                    fromPos: parent.position,
+                    toPos: child.position,
+                    fromWidth: parent.customWidth,
+                    fromCustomHeight: parent.customHeight,
+                    toWidth: child.customWidth,
+                    toCustomHeight: child.customHeight,
+                    measuredFromH: heights[parent.id],
+                    measuredToH: heights[child.id],
+                    isActive: highlighted.contains(child.id) && highlighted.contains(pid)
+                ))
             }
-            let w = max(1, 1.6 * viewport.scale)
-            ctx.stroke(muted, with: .color(Theme.edge), style: StrokeStyle(lineWidth: w, lineCap: .round))
-            ctx.stroke(active, with: .color(Theme.edgeActive), style: StrokeStyle(lineWidth: w * 1.4, lineCap: .round))
+
+            guard specs != lastSpecs else { return }
+            lastSpecs = specs
+
+            let muted = CGMutablePath()
+            let active = CGMutablePath()
+            for child in blocks {
+                guard let pid = child.parentId, let parent = byId[pid] else { continue }
+                let pr = TreeLayoutEngine.rect(parent, heights: heights)
+                let cr = TreeLayoutEngine.rect(child, heights: heights)
+                let start = CGPoint(x: pr.maxX, y: pr.minY + min(pr.height / 2, 88))
+                let end = CGPoint(x: cr.minX, y: cr.minY + min(cr.height / 2, 88))
+                let dx = max(40, abs(end.x - start.x) * 0.5)
+                let target = (highlighted.contains(child.id) && highlighted.contains(pid)) ? active : muted
+                target.move(to: start)
+                target.addCurve(to: end,
+                                control1: CGPoint(x: start.x + dx, y: start.y),
+                                control2: CGPoint(x: end.x - dx, y: end.y))
+            }
+            mutedLayer.path = muted
+            activeLayer.path = active
+        }
+
+        private func applyColorsIfNeeded() {
+            let isDark = effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+            guard cachedIsDark != isDark else { return }
+            cachedIsDark = isDark
+            mutedLayer.strokeColor = (isDark ? NSColor(white: 1, alpha: 0.16) : NSColor(white: 0, alpha: 0.18)).cgColor
+            activeLayer.strokeColor = NSColor(hex: isDark ? 0xE53935 : 0xC62020, alpha: 0.72).cgColor
         }
     }
 }
@@ -518,29 +684,30 @@ struct EmptyCanvasComposer: View {
                 VStack(alignment: .leading, spacing: 8) {
                     WorkspaceAttachHint()
                         .padding(.horizontal, 6)
-                    PromptComposerView(
-                        placeholder: "Ask anything…",
-                        isStreaming: false,
-                        actionTitle: "Ask",
-                        actionIcon: "arrow.up",
-                        initialAgent: session.composerAgent,
-                        compact: false,
-                        syncWithCanvasAgent: true,
-                        respondsToFocusShortcut: !session.isPageMode,
-                        externalText: $session.composerDraftText,
-                        dockToggleTitle: session.isEmbedded ? nil : "Side Chat",
-                        dockToggleIcon: session.isEmbedded ? nil : "sidebar.right",
-                        dockToggleHelp: "Open chat in right sidebar (⌘L)",
-                        onToggleDock: session.isEmbedded ? nil : { session.setChatDockMode(.rightSidebar) },
-                        onSubmitBoth: { text in
-                            _ = session.submitDualPrompt(text, parentId: nil)
-                        },
-                        onSubmit: { text, agent, model, effort in
-                            session.setCanvasDefaultAgent(agent)
-                            session.submitRoot(text: text, agent: agent, model: model, effort: effort)
-                        },
-                        onStop: {}
-                    )
+                    ObservedComposerDraft(draft: session.composerDraft) { textBinding in
+                        PromptComposerView(
+                            placeholder: "Ask anything…",
+                            isStreaming: false,
+                            actionTitle: "Ask",
+                            actionIcon: "arrow.up",
+                            initialAgent: session.composerAgent,
+                            compact: false,
+                            respondsToFocusShortcut: !session.isPageMode,
+                            externalText: textBinding,
+                            dockToggleTitle: session.isEmbedded ? nil : "Side Chat",
+                            dockToggleIcon: session.isEmbedded ? nil : "sidebar.right",
+                            dockToggleHelp: "Open chat in right sidebar (⌘L)",
+                            onToggleDock: session.isEmbedded ? nil : { session.setChatDockMode(.rightSidebar) },
+                            onSubmitBoth: { text in
+                                _ = session.submitDualPrompt(text, parentId: nil)
+                            },
+                            onSubmit: { text, choice, raw in
+                                session.submitRoot(text: text, agent: choice?.provider ?? session.composerAgent, model: choice?.model, effort: choice?.effort,
+                                               useAuto: choice == nil, routingText: raw)
+                            },
+                            onStop: {}
+                        )
+                    }
                 }
                 .frame(maxWidth: 680)
                 .padding(.horizontal, 24)
@@ -638,7 +805,7 @@ struct ZoomPill: View {
                 .foregroundStyle(Theme.accent)
         }
         .padding(.horizontal, 10).padding(.vertical, 5)
-        .background(Capsule().fill(.regularMaterial))
+        .background(Capsule().fill(Theme.popoverBackground.opacity(0.94)))
         .overlay(Capsule().strokeBorder(Theme.cardBorder))
         .fixedSize()
     }

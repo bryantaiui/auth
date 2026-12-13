@@ -39,7 +39,6 @@ final class CanvasStore: @unchecked Sendable {
     static func makeEncoder() -> JSONEncoder {
         let e = JSONEncoder()
         e.dateEncodingStrategy = .iso8601
-        e.outputFormatting = [.prettyPrinted, .sortedKeys]
         return e
     }
 
@@ -49,16 +48,21 @@ final class CanvasStore: @unchecked Sendable {
         return d
     }
 
-    /// Atomic write: data is written to a temp file and swapped into place.
+    /// Atomic write: data is written once to a staging temp file and swapped into place.
     func atomicWrite(_ data: Data, to url: URL) throws {
         ioLock.lock(); defer { ioLock.unlock() }
         try fm.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
         let tmp = url.deletingLastPathComponent().appendingPathComponent(".\(url.lastPathComponent).\(UUID().uuidString).tmp")
-        try data.write(to: tmp, options: .atomic)
-        if fm.fileExists(atPath: url.path) {
-            _ = try fm.replaceItemAt(url, withItemAt: tmp)
-        } else {
-            try fm.moveItem(at: tmp, to: url)
+        do {
+            try data.write(to: tmp)
+            if fm.fileExists(atPath: url.path) {
+                _ = try fm.replaceItemAt(url, withItemAt: tmp)
+            } else {
+                try fm.moveItem(at: tmp, to: url)
+            }
+        } catch {
+            try? fm.removeItem(at: tmp)
+            throw error
         }
     }
 

@@ -43,7 +43,7 @@ extension SelfTestRunner {
         t.begin("Phase 2 — branch context & session routing")
         runBranchTests(t)
 
-        for provider in AgentProvider.allCases {
+        for provider in [AgentProvider.antigravity, .claude] {
             await liveHandshake(t, provider: provider, env: env)
         }
         await managerLifecycle(t)
@@ -150,7 +150,7 @@ extension SelfTestRunner {
         defer { try? FileManager.default.removeItem(at: scratch) }
         let manager = await MainActor.run { AgentManager(probeDirectory: scratch) }
         var trees: [Int32] = []
-        for p in AgentProvider.allCases {
+        for p in [AgentProvider.antigravity, .claude] {
             do {
                 let info = try await manager.newSession(p, cwd: scratch.path)
                 t.check(!info.sessionId.isEmpty, "\(p.displayName): manager.newSession ok")

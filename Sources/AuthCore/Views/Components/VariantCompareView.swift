@@ -34,6 +34,7 @@ struct VariantCompareView: View {
                     }
                     .buttonStyle(.bordered)
                     .controlSize(.small)
+                    .disabled(variants.contains { $0.status.isActive || $0.reviewRun?.phase == .reviewing })
                 }
                 Button { session.compareVariantGroupId = nil } label: {
                     Image(systemName: "xmark")
@@ -88,7 +89,8 @@ struct VariantCompareView: View {
                 }
                 Spacer()
                 StatusIndicator(status: block.status)
-                if let cid = session.activeCanvasId, hasWorktree, !block.status.isActive {
+                if let cid = session.activeCanvasId, hasWorktree, block.reviewRun == nil,
+                   !variants.contains(where: { $0.status.isActive }) {
                     Button("Apply Winner") {
                         controller.applyWinningVariant(canvasId: cid, winnerBlockId: block.id)
                     }

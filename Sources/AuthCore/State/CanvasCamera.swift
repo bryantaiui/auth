@@ -29,7 +29,7 @@ final class CanvasCamera: ObservableObject {
             MainActor.assumeIsolated { self?.isActivelyZooming = false }
         }
         zoomSettleWork = work
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.14, execute: work)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.12, execute: work)
     }
 
     func endActiveZoomSoon() {
@@ -38,7 +38,7 @@ final class CanvasCamera: ObservableObject {
             MainActor.assumeIsolated { self?.isActivelyZooming = false }
         }
         zoomSettleWork = work
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.12, execute: work)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.10, execute: work)
     }
 
     func updateCardHeight(_ id: UUID, _ height: CGFloat) {

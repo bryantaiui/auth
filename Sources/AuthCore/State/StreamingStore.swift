@@ -12,6 +12,8 @@ final class StreamingBlockBuffer: ObservableObject {
     @Published var isStalled: Bool = false
     @Published var stalledSeconds: Int = 0
 
+    var hasTurnActivity = false
+    var hasNonMessageActivity = false
     var lastActivityAt: Date = Date()
     var lastCheckpointAt: Date = Date()
 
@@ -31,11 +33,12 @@ final class StreamingStore {
     private var pendingDeltas: [UUID: (canvasId: UUID, response: String, thinking: String)] = [:]
     private var flushScheduled = false
 
-    /// Called every ~2s per streaming block so persistence / context stay warm without per-token re-renders.
+    /// Called every ~5s per streaming block so persistence / context stay warm without per-token re-renders.
     var onPeriodicCheckpoint: ((UUID, UUID, String, String) -> Void)?
 
     var hasActiveStreams: Bool { !buffers.isEmpty }
     var activeBlockIds: [UUID] { Array(buffers.keys) }
+    var activeCanvasIds: Set<UUID> { Set(buffers.values.map(\.canvasId)) }
 
     func buffer(for blockId: UUID) -> StreamingBlockBuffer? {
         buffers[blockId]
@@ -66,7 +69,10 @@ final class StreamingStore {
 
         guard !flushScheduled else { return }
         flushScheduled = true
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) { [weak self] in
+        let buf = buffers[blockId]
+        let totalBytes = (buf?.responseMarkdown.utf8.count ?? 0) + (buf?.thinkingText.utf8.count ?? 0)
+        let interval: TimeInterval = totalBytes >= 6144 ? 0.10 : 0.05
+        DispatchQueue.main.asyncAfter(deadline: .now() + interval) { [weak self] in
             MainActor.assumeIsolated { self?.flushPending() }
         }
     }
@@ -102,7 +108,7 @@ final class StreamingStore {
                 buf.isStalled = false
                 buf.stalledSeconds = 0
             }
-            if now.timeIntervalSince(buf.lastCheckpointAt) >= 2.0 {
+            if now.timeIntervalSince(buf.lastCheckpointAt) >= 5.0 {
                 buf.lastCheckpointAt = now
                 onPeriodicCheckpoint?(buf.canvasId, buf.blockId, buf.responseMarkdown, buf.thinkingText)
             }
